@@ -29,7 +29,8 @@ from core.mcp_esquemas import REPORTES_DOCX, REPORTES_XLSX
 #: especificaciones, y por tanto también deshacerlas.
 NIVEL = {'set_specs': 'specs', 'set_memoria': 'specs', 'set_overhead': 'pie',
          'set_formula': 'pie', 'create_valuation': 'obra',
-         'set_valuation_progress': 'obra'}
+         'set_valuation_progress': 'obra', 'create_requirement': 'obra',
+         'set_requirement_tdr': 'obra'}
 
 _NOMBRE_NIVEL = {'specs': 'especificaciones ni memoria',
                  'pie': 'pie de presupuesto, gastos ni fórmula'}
@@ -211,7 +212,7 @@ class Operaciones:
         try:
             conn.create_function("_norm", 1, norm_busqueda)
             sql = (f"SELECT id, nombre, cliente, ubicacion, estado, moneda, "
-                   f"modificado_en FROM proyectos WHERE {cond}")
+                   f"modificado_en, administrador FROM proyectos WHERE {cond}")
             par = list(par)
             if query.strip():
                 sql += " AND _norm(nombre || ' ' || COALESCE(cliente,'')) LIKE ?"
@@ -225,6 +226,7 @@ class Operaciones:
         return {"total": total, "projects": [
             {"project_id": r['id'], "name": r['nombre'],
              "client": r['cliente'] or '', "location": r['ubicacion'] or '',
+             "site_manager": r['administrador'] or '',
              "state": r['estado'] or 'elaboracion',
              "currency": r['moneda'] or 'Soles',
              "modified": r['modificado_en']} for r in filas]}
@@ -247,6 +249,7 @@ class Operaciones:
         return {
             "project_id": project_id, "name": p['nombre'],
             "client": p.get('cliente') or '',
+            "site_manager": p.get('administrador') or '',
             "modality": p.get('modalidad') or '',
             "location": p.get('ubicacion') or '', "state": est,
             "cost_date": p.get('costo_al') or '', "term_days": p.get('plazo'),
@@ -302,6 +305,9 @@ class Operaciones:
                          unit_price=p['precio_unitario'] or 0,
                          has_acu=p['id'] in con_acu,
                          has_metrados=p['id'] in con_plan)
+            if p.get('separador'):
+                d["separator"] = {v: k for k, v in self._SEPARADOR.items()}.get(
+                    p['separador'], p['separador'])
             sel.append(d)
         return {"total": len(sel), "offset": offset,
                 "items": sel[offset:offset + limit]}
@@ -328,7 +334,10 @@ class Operaciones:
                      "description": i['descripcion'], "type": i['tipo'],
                      "unit": i['unidad'], "subitem_id": i['sub_partida_id'],
                      "crew": i['cuadrilla'] or 0,
-                     "quantity": i['cantidad'] or 0, "price": i['precio'] or 0,
+                     "quantity": i['cantidad_neta'] or 0,
+                     "waste_pct": i['desperdicio'] or 0,
+                     "quantity_with_waste": i['cantidad'] or 0,
+                     "price": i['precio'] or 0,
                      "partial": i['parcial']} for i in items]}
 
     @staticmethod
@@ -761,6 +770,11 @@ class Operaciones:
             if rend is not None:
                 ops.aplicar_rendimiento(conn, item_id, rend)
             for n, r in enumerate(resources or []):
+                if ('resource_id' in r) == ('subitem_id' in r):
+                    raise ErrorMCP(f"resources[{n}]: da resource_id o subitem_id")
+                if 'subitem_id' in r:
+                    self._enlazar_sub(conn, item_id, r, f"resources[{n}]")
+                    continue
                 rec = conn.execute("SELECT tipo, unidad, codigo FROM recursos WHERE id=?",
                                    (r['resource_id'],)).fetchone()
                 if rec is None or rec['codigo'] == 'SUBPARTIDA':
@@ -788,6 +802,20 @@ class Operaciones:
             pu = _recalcular_pu(conn, item_id)
             return {"item_id": item_id, "unit_price": pu}
         return self._escribir('set_acu', pid, 'presupuesto', cambio)
+
+    @staticmethod
+    def _enlazar_sub(conn, item_id, r, donde):
+        """Una sub-partida como línea del ACU (su precio es su PU)."""
+        from core import subpartidas as sp
+        if 'crew' in r or 'quantity' not in r:
+            raise ErrorMCP(f"{donde}: una sub-partida lleva quantity (sin crew)")
+        if conn.execute("SELECT 1 FROM acu_items WHERE partida_id=? AND "
+                        "sub_partida_id=?", (item_id, r['subitem_id'])).fetchone():
+            raise ErrorMCP(f"{donde}: esa sub-partida ya está en el ACU")
+        try:
+            sp.enlazar(conn, item_id, r['subitem_id'], float(r['quantity']))
+        except ValueError as e:
+            raise ErrorMCP(f"{donde}: {e} (usa list_subitems)") from None
 
     # ── Editar lo existente ──────────────────────────────────────────────
     def edit_items(self, project_id: int, changes: list):
@@ -964,6 +992,13 @@ class Operaciones:
             for n, c in enumerate(changes or []):
                 donde = f"changes[{n}]"
                 ln = linea(c, donde)
+                if 'waste_pct' in c:
+                    try:
+                        ops.fijar_desperdicio(conn, ln['id'], c['waste_pct'])
+                    except ValueError as e:
+                        raise ErrorMCP(f"{donde}: {e}") from None
+                    if 'crew' not in c and 'quantity' not in c:
+                        continue
                 if ('crew' in c) == ('quantity' in c):
                     raise ErrorMCP(f"{donde}: da crew o quantity (una de las dos)")
                 cuad, cant = 0.0, c.get('quantity')
@@ -988,6 +1023,7 @@ class Operaciones:
 
     # ── Proyecto y pie ───────────────────────────────────────────────────
     _CAMPOS_PROYECTO = {'name': 'nombre', 'client': 'cliente',
+                        'site_manager': 'administrador',
                         'location': 'ubicacion', 'sub_budget': 'sub_presupuesto',
                         'cost_date': 'costo_al', 'term_days': 'plazo',
                         'total_name': 'total_nombre'}
@@ -1203,10 +1239,7 @@ class Operaciones:
                     (i, f['duracion'], f['inicio_dia'], f['predecesoras'],
                      f['es_hito']))
             mapa = c.get_cronograma_map(conn, project_id)
-            inv = {v: k for k, v in rownum.items()}
-            items = {p['item']: p['id'] for p in partidas}
-            grafo = {i: [x['pid'] for x in c.parse_predecesoras(
-                d.get('predecesoras') or '', inv, items)] for i, d in mapa.items()}
+            grafo = self._grafo_predecesoras(mapa, partidas)
             # Solo los ciclos que pasan por lo enlazado en ESTA llamada: un
             # proyecto importado puede traer alguno y no debe bloquear el resto.
             for t in tasks or []:
@@ -1219,14 +1252,18 @@ class Operaciones:
             plazo = proy.get('plazo') or 0
             tareas = c.cpm(mapa, partidas, plazo,
                            c.dias_no_laborables(proy, plazo + 365))
-            return {"updated": len(tocar),
-                    "programmed_days": max((t['EF'] for t in tareas.values()),
-                                           default=0),
-                    "term_days": plazo,
+            res = {"updated": len(tocar),
+                   "programmed_days": max((t['EF'] for t in tareas.values()),
+                                          default=0),
+                   "term_days": plazo,
                     "tasks": [{"item_id": i, "start": tareas[i]['ES'],
                                "finish": tareas[i]['EF'],
                                "critical": bool(tareas[i]['critical'])}
                               for i in list(tocar)[:500] if i in tareas]}
+            avisos = self._avisos_cronograma(partidas, mapa, tareas, plazo, grafo)
+            if avisos:
+                res["warnings"] = avisos
+            return res
         return self._escribir('set_schedule', project_id, 'cronograma', cambio)
 
     def _niveles_de_forzar(self, conn, proy) -> set:
@@ -1286,38 +1323,105 @@ class Operaciones:
         return r
 
     # ── Especificaciones y memoria ───────────────────────────────────────
+    #: Con el ACU cada partida pesa ~1-3 kB: menos por página.
+    LIMITE_SPECS_CON_ACU = 40
+
+    @staticmethod
+    def _acu_para_specs(conn, part_id: int, cache: dict) -> dict:
+        """Los insumos que se compran y contratan (sub-partidas abiertas),
+        agrupados por tipo, sin precios: lo que necesita quien redacta."""
+        from core.database import get_acu_hojas
+        grupos = {"MO": {}, "MAT": {}, "EQ": {}, "SC": {}}
+        subs = {}
+        for h in get_acu_hojas(conn, part_id, cache):
+            tipo = h['tipo'] if h['tipo'] in grupos else 'MAT'
+            und = h['unidad'] or ''
+            clave = (h['descripcion'], und)
+            d = grupos[tipo].get(clave)
+            if d is None:
+                d = grupos[tipo][clave] = {"description": h['descripcion'],
+                                           "unit": und, "quantity": 0.0}
+            d["quantity"] += h['cantidad'] or 0
+            sid = h.get('de_subpartida') or h.get('sub_partida_id')
+            if sid:
+                d["subitem_id"] = sid
+                subs.setdefault(sid, None)
+        for sid in subs:
+            r = conn.execute("SELECT item, descripcion, unidad FROM partidas "
+                             "WHERE id=?", (sid,)).fetchone()
+            subs[sid] = {"subitem_id": sid, "item": r['item'] if r else '',
+                         "description": r['descripcion'] if r else '',
+                         "unit": (r['unidad'] or '') if r else ''}
+        out = {t: [dict(d, quantity=round(d["quantity"], 4))
+                   for d in g.values()] for t, g in grupos.items() if g}
+        if subs:
+            out["subitems"] = list(subs.values())
+        return out
+
     def get_specs(self, project_id: int, item_ids: list | None = None,
-                  only_missing: bool = False, offset: int = 0, limit: int = 100):
+                  only_missing: bool = False, offset: int = 0, limit: int = 100,
+                  title_item_id: int | None = None, with_acu: bool | None = None):
         from core.database import get_db
         from core.textos_spec import a_texto
+        if with_acu is None:            # quien pide partidas concretas, redacta
+            with_acu = bool(item_ids or only_missing or title_item_id)
         conn = get_db()
         try:
-            self._proyecto(conn, project_id)
-            filas = [p for p in ops.partidas_en_orden(conn, project_id)
-                     if not p['es_titulo']]
+            proy = self._proyecto(conn, project_id)
+            todas = ops.partidas_en_orden(conn, project_id)
+            filas = [p for p in todas if not p['es_titulo']]
+            titulo = None
+            if title_item_id is not None:
+                titulo = next((p for p in todas if p['id'] == title_item_id), None)
+                if titulo is None or not titulo['es_titulo']:
+                    raise ErrorMCP(f"{title_item_id} no es un título de este "
+                                   "proyecto (usa list_items)")
+                debajo = set(estructura_ops.Arbol(
+                    conn, project_id, titulo['sub_presupuesto_id']
+                ).descendientes(title_item_id))
+                filas = [p for p in filas if p['id'] in debajo]
+            if item_ids:
+                por_id = {p['id']: p for p in filas}
+                malas = [i for i in item_ids if i not in por_id]
+                if malas:
+                    raise ErrorMCP("no son partidas de este proyecto"
+                                   + (" bajo ese título" if titulo else "")
+                                   + f": {malas}")
+                filas = [por_id[i] for i in dict.fromkeys(item_ids)]
+            textos = [a_texto(p['especificaciones']) for p in filas]
+            sin = sum(1 for t, n in textos if not t)
+            pares = [x for x in zip(filas, textos)
+                     if not (only_missing and x[1][0])]
+            total = len(pares)
+            if with_acu:
+                limit = min(limit, self.LIMITE_SPECS_CON_ACU)
+            pagina = pares if item_ids else pares[offset:offset + limit]
+            cache: dict = {}
+            out = []
+            for p, (t, n) in pagina:
+                d = {"item_id": p['id'], "item": p['item'],
+                     "description": p['descripcion'], "unit": p['unidad'] or '',
+                     "chars": len(t), "images": n}
+                if item_ids:
+                    d["text"] = t
+                if with_acu:
+                    d.update(quantity=p['metrado'] or 0,
+                             performance=p['rendimiento'] or 0,
+                             acu=self._acu_para_specs(conn, p['id'], cache))
+                out.append(d)
         finally:
             conn.close()
-        if item_ids:
-            por_id = {p['id']: p for p in filas}
-            malas = [i for i in item_ids if i not in por_id]
-            if malas:
-                raise ErrorMCP(f"no son partidas de este proyecto: {malas}")
-            filas = [por_id[i] for i in dict.fromkeys(item_ids)]
-        textos = [a_texto(p['especificaciones']) for p in filas]
-        sin = sum(1 for t, n in textos if not t)
-        pares = [x for x in zip(filas, textos)
-                 if not (only_missing and x[1][0])]
-        total = len(pares)
-        out = []
-        for p, (t, n) in pares[
-                0 if item_ids else offset:None if item_ids else offset + limit]:
-            d = {"item_id": p['id'], "item": p['item'],
-                 "description": p['descripcion'], "unit": p['unidad'] or '',
-                 "chars": len(t), "images": n}
-            if item_ids:
-                d["text"] = t
-            out.append(d)
-        return {"total": total, "without_spec": sin, "items": out}
+        res = {"total": total, "without_spec": sin, "items": out}
+        if titulo is not None:
+            res["title"] = {"item_id": titulo['id'], "item": titulo['item'],
+                            "description": titulo['descripcion']}
+        if with_acu:
+            res["workday_hours"] = proy.get('jornada_laboral') or 8
+        if not item_ids:
+            res["offset"] = offset
+            if offset + len(out) < total:
+                res["next_offset"] = offset + len(out)
+        return res
 
     @staticmethod
     def _cuidar_texto(donde, anterior, replace, discard_images):
@@ -1340,7 +1444,7 @@ class Operaciones:
 
         def cambio(conn, proy):
             por_id = {p['id']: p for p in ops.partidas_en_orden(conn, project_id)}
-            vistos = set()
+            vistos, avisos, cache = set(), [], {}
             for n, x in enumerate(specs):
                 p = por_id.get(x['item_id'])
                 if p is None:
@@ -1355,10 +1459,119 @@ class Operaciones:
                                    p['especificaciones'], replace, discard_images)
                 conn.execute("UPDATE partidas SET especificaciones=? WHERE id=?",
                              (a_html(x['text'].strip()), p['id']))
-            return {"updated": sorted(vistos)}
+                aviso = self._aviso_spec(conn, p, x['text'], cache)
+                if aviso:
+                    avisos.append(aviso)
+            res = {"updated": sorted(vistos)}
+            if avisos:
+                res["warnings"] = avisos
+            return res
         return self._escribir('set_specs', project_id, 'specs', cambio)
 
-    def get_memoria(self, project_id: int):
+    @staticmethod
+    def _aviso_spec(conn, p, texto, cache) -> dict | None:
+        """Avisa (no bloquea) si la partida no tiene ACU o si el texto nombra
+        en MATERIALES o EQUIPOS insumos que su ACU no tiene."""
+        from core.database import get_acu_hojas
+        from core.prompts_ia import acu_global, insumos_nombrados
+        from utils.formatting import norm_busqueda
+        hojas = get_acu_hojas(conn, p['id'], cache)
+        base = {"item_id": p['id'], "item": p['item']}
+        if not hojas:
+            return dict(base, no_acu=True,
+                        message="la partida no tiene ACU: no se pudo comprobar "
+                                "que los materiales y equipos sean los suyos")
+        if acu_global([(h['descripcion'], h['tipo'], h['unidad'])
+                       for h in hojas]):
+            return None
+        faltan = insumos_nombrados(texto, [h['descripcion'] or '' for h in hojas],
+                                   norm_busqueda)
+        if not faltan:
+            return None
+        return dict(base, not_in_acu=faltan,
+                    message="el texto nombra insumos que no están en su ACU "
+                            "(get_specs con with_acu los muestra): "
+                            + ", ".join(faltan))
+
+    #: Partidas «principales» que trae get_memoria: las de mayor monto.
+    PARTIDAS_MEMORIA = 25
+
+    def _contexto_memoria(self, project_id: int, p: dict) -> dict:
+        """Lo que hace falta para redactar la memoria en una llamada; los
+        montos son los del presupuesto impreso (`pie_efectivo`)."""
+        from core.database import calcular_totales, get_db
+        from core.pie import nombre_total, pie_efectivo
+        from utils.formatting import monto_en_letras
+        items, t = calcular_totales(project_id)
+        conn = get_db()
+        try:
+            lineas, total = pie_efectivo(conn, project_id, t['cd'])
+            subs = conn.execute(
+                "SELECT id, nombre FROM sub_presupuestos WHERE proyecto_id=?"
+                " ORDER BY orden, id", (project_id,)).fetchall()
+        finally:
+            conn.close()
+        total = total if lineas else t['total']
+        pie = ([{"name": x['nombre'], "kind": x['tipo'],
+                 "value": round(x['valor'] or 0, 2)} for x in lineas]
+               if lineas else
+               [{"name": n, "value": round(t[k] or 0, 2)} for n, k in
+                (("Gastos generales", 'gf'), ("Utilidad", 'utilidad'),
+                 ("Subtotal", 'subtotal'), ("Impuesto", 'igv'))])
+        moneda = p.get('moneda') or 'Soles'
+        por_sub: dict = {}
+        titulos, partidas = [], []
+        for i in items:
+            x = i['partida']
+            if x['es_titulo']:
+                if x['nivel'] == 1:
+                    sid = x['sub_presupuesto_id'] or 0
+                    por_sub[sid] = por_sub.get(sid, 0) + (i['total'] or 0)
+                if x['nivel'] <= 2:
+                    titulos.append({"item_id": x['id'], "item": x['item'],
+                                    "level": x['nivel'],
+                                    "description": x['descripcion'],
+                                    "total": round(i['total'] or 0, 2)})
+            else:
+                partidas.append({"item_id": x['id'], "item": x['item'],
+                                 "description": x['descripcion'],
+                                 "unit": x['unidad'] or '',
+                                 "quantity": x['metrado'] or 0,
+                                 "total": round(i['total'] or 0, 2)})
+        cd = t['cd'] or 0
+        partidas.sort(key=lambda x: -x['total'])
+        for x in partidas:
+            x["share_pct"] = round(100 * x['total'] / cd, 2) if cd else 0
+        partes = [x.strip() for x in (p.get('ubicacion') or '').split(',')
+                  if x.strip()]
+        return {
+            "project": {
+                "name": p['nombre'], "client": p.get('cliente') or '',
+                "location": p.get('ubicacion') or '',
+                "district": partes[0] if partes else '',
+                "province": partes[1] if len(partes) > 1 else '',
+                "department": partes[2] if len(partes) > 2 else '',
+                "latitude": p.get('latitud'), "longitude": p.get('longitud'),
+                "altitude_m": p.get('altitud'),
+                "modality": p.get('modalidad') or '',
+                "term_days": p.get('plazo'),
+                "start_date": p.get('fecha_inicio') or '',
+                "cost_date": p.get('costo_al') or '',
+                "notes": (p.get('notas') or '').strip()},
+            "currency": moneda,
+            "sub_budgets": [{"sub_budget_id": 0, "name":
+                             p.get('sub_presupuesto') or 'Principal',
+                             "total": round(por_sub.get(0, 0), 2)}]
+            + [{"sub_budget_id": r['id'], "name": r['nombre'],
+                "total": round(por_sub.get(r['id'], 0), 2)} for r in subs],
+            "titles": titulos[:300],
+            "direct_cost": round(cd, 2), "footer": pie,
+            "total_name": nombre_total(p), "total": round(total or 0, 2),
+            "total_in_words": monto_en_letras(total or 0, moneda),
+            "item_count": len(partidas),
+            "main_items": partidas[:self.PARTIDAS_MEMORIA]}
+
+    def get_memoria(self, project_id: int, with_context: bool = True):
         from core.database import get_db
         from core.textos_spec import a_texto
         conn = get_db()
@@ -1367,7 +1580,36 @@ class Operaciones:
         finally:
             conn.close()
         texto, n = a_texto(p.get('memoria_descriptiva'))
-        return {"project_id": project_id, "text": texto, "images": n}
+        res = {"project_id": project_id, "text": texto, "images": n}
+        if with_context:
+            res["context"] = self._contexto_memoria(project_id, p)
+        return res
+
+    @staticmethod
+    def _aviso_memoria(conn, project_id, proy, text) -> list:
+        """Un total citado que no es ningún monto del presupuesto (CD, líneas
+        del pie, total, sub-presupuestos): aviso, no bloqueo."""
+        from core.database import calcular_totales
+        from core.pie import pie_efectivo
+        from core.prompts_ia import totales_citados
+        from utils.formatting import norm_busqueda
+        citados = totales_citados(text, norm_busqueda)
+        if not citados:
+            return []
+        items, t = calcular_totales(project_id, conn)
+        lineas, total = pie_efectivo(conn, project_id, t['cd'])
+        total = total if lineas else t['total']
+        conocidos = {t['cd'], total, t['total']}
+        conocidos |= {x['valor'] for x in lineas or ()}
+        conocidos |= {i['total'] for i in items
+                      if i['partida']['es_titulo'] and i['partida']['nivel'] == 1}
+        conocidos = [round(v or 0, 2) for v in conocidos]
+        malos = [v for v in citados
+                 if not any(abs(v - k) <= 1.0 for k in conocidos)]
+        return [{"cited": v, "budget_total": round(total or 0, 2),
+                 "message": f"el texto cita {v:,.2f} como total, pero el "
+                            f"presupuesto da {total:,.2f} (get_memoria trae "
+                            "los montos)"} for v in dict.fromkeys(malos)]
 
     def set_memoria(self, project_id: int, text: str, replace: bool = False,
                     discard_images: bool = False):
@@ -1378,7 +1620,11 @@ class Operaciones:
                                replace, discard_images)
             conn.execute("UPDATE proyectos SET memoria_descriptiva=? WHERE id=?",
                          (a_html(text.strip()), project_id))
-            return {"project_id": project_id, "chars": len(text.strip())}
+            res = {"project_id": project_id, "chars": len(text.strip())}
+            avisos = self._aviso_memoria(conn, project_id, proy, text)
+            if avisos:
+                res["warnings"] = avisos
+            return res
         return self._escribir('set_memoria', project_id, 'specs', cambio)
 
     # ── Detalle de gastos (generales u otro rubro del pie) ───────────────
@@ -1612,9 +1858,11 @@ class Operaciones:
         mons = []
         for n, m in enumerate(monomials):
             comps = []
-            for cod in m['index_codes']:
+            from core.indices_inei import codigo_iu
+            for escrito in m['index_codes']:
+                cod = codigo_iu(escrito)            # «7» → 07, «47 - 1» → 47-1
                 if cod not in libres:
-                    raise ErrorMCP(f"monomials[{n}]: el índice {cod} no está en "
+                    raise ErrorMCP(f"monomials[{n}]: el índice {escrito} no está en "
                                    "la obra o ya se usó (get_formula da las "
                                    "incidencias; GU va solo)")
                 comps.append(dict(libres.pop(cod)))
@@ -1725,6 +1973,51 @@ class Operaciones:
         return self._externa('set_formula', project_id, accion, 'pie')
 
     # ── Cronograma (lectura) y curva S ───────────────────────────────────
+    @staticmethod
+    def _titulo_padre(conn, project_id, partidas) -> dict:
+        """id de partida → su título inmediato (o None en la raíz)."""
+        out = {}
+        for sub in {p['sub_presupuesto_id'] for p in partidas}:
+            out.update(estructura_ops.Arbol(conn, project_id, sub).padre)
+        return out
+
+    @staticmethod
+    def _avisos_cronograma(partidas, mapa, tareas, plazo, grafo) -> list:
+        """Lo que conviene mirar tras programar; no bloquea."""
+        avisos = []
+        fin = max((t['EF'] for t in tareas.values()), default=0)
+        if plazo and fin > plazo:
+            tarde = [p['item'] for p in partidas if not p['es_titulo']
+                     and p['id'] in tareas and tareas[p['id']]['EF'] > plazo]
+            avisos.append({"kind": "over_term", "programmed_days": fin,
+                           "term_days": plazo, "items": tarde[:50],
+                           "message": f"el cronograma termina el día {fin}, "
+                                      f"después del plazo de {plazo} días"})
+        sin = [p['item'] for p in partidas if not p['es_titulo'] and not (
+            mapa.get(p['id']) and (mapa[p['id']].get('duracion')
+                                   or mapa[p['id']].get('es_hito')))]
+        if sin:
+            avisos.append({"kind": "no_duration", "count": len(sin),
+                           "items": sin[:50],
+                           "message": f"{len(sin)} partida(s) sin duración"})
+        por_id = {p['id']: p for p in partidas}
+        for i in grafo:
+            ciclo = _ciclo(grafo, i)
+            if ciclo:
+                avisos.append({"kind": "cycle", "items": [
+                    por_id[x]['item'] if x in por_id else str(x) for x in ciclo],
+                    "message": "hay predecesoras en ciclo (venían de antes)"})
+                break
+        return avisos
+
+    @staticmethod
+    def _grafo_predecesoras(mapa, partidas) -> dict:
+        from core import cronograma as c
+        inv = {v: k for k, v in c.numerar_filas(partidas).items()}
+        items = {p['item']: p['id'] for p in partidas}
+        return {i: [x['pid'] for x in c.parse_predecesoras(
+            d.get('predecesoras') or '', inv, items)] for i, d in mapa.items()}
+
     def get_schedule(self, project_id: int, offset: int = 0, limit: int = 200):
         from core import cronograma as c
         from core.database import get_db
@@ -1733,26 +2026,47 @@ class Operaciones:
             proy = self._proyecto(conn, project_id)
             partidas = ops.partidas_en_orden(conn, project_id)
             mapa = c.get_cronograma_map(conn, project_id)
+            padre = self._titulo_padre(conn, project_id, partidas)
         finally:
             conn.close()
         plazo = proy.get('plazo') or 0
         tareas = c.cpm(mapa, partidas, plazo, c.dias_no_laborables(proy, plazo + 365))
         fila = c.numerar_filas(partidas)
+        jornada = proy.get('jornada_laboral') or 8
+        calc = c.calcular_duraciones_desde_metrado(partidas, jornada)
+        por_id = {p['id']: p for p in partidas}
+        inv = {v: k for k, v in fila.items()}
+        items = {p['item']: p['id'] for p in partidas}
         todas = [p for p in partidas if not p['es_titulo']]
         out = []
         for p in todas[offset:offset + limit]:
             m, t = mapa.get(p['id'], {}), tareas.get(p['id'])
+            tit = por_id.get(padre.get(p['id']))
             out.append({"item_id": p['id'], "item": p['item'],
                         "description": p['descripcion'],
+                        "unit": p['unidad'] or '',
+                        "quantity": p['metrado'] or 0,
+                        "performance": p['rendimiento'] or 0,
+                        "computed_duration": calc.get(p['id']),
+                        "title": {"item_id": tit['id'], "item": tit['item'],
+                                  "description": tit['descripcion']}
+                        if tit else None,
                         "gantt_row": fila[p['id']], "scheduled": bool(m),
                         "duration": m.get('duracion') if m else None,
                         "predecessors": m.get('predecesoras') or '',
+                        "predecessor_ids": [
+                            {"item_id": x['pid'],
+                             "type": c._TIPO_ES.get(x['tipo'], x['tipo']),
+                             "lag": x['lag']}
+                            for x in c.parse_predecesoras(
+                                m.get('predecesoras') or '', inv, items)],
                         "milestone": bool(m.get('es_hito')),
                         "start": t['ES'] if t else None,
                         "finish": t['EF'] if t else None,
                         "critical": bool(t and t['critical'])})
         return {"total": len(todas), "term_days": plazo,
                 "start_date": proy.get('fecha_inicio') or '',
+                "workday_hours": jornada,
                 "programmed_days": max((t['EF'] for t in tareas.values()),
                                        default=0),
                 "tasks": out}
@@ -1778,6 +2092,211 @@ class Operaciones:
                           "real_amount": x['x_mon'],
                           "deviation_pct": x['desviacion']}.items()}
                          for x in r['filas']]}
+
+    # ── Requerimientos (Control de Obra) ─────────────────────────────────
+    _TIPOS_REQ = {'mat': 'materiales', 'eq': 'equipos', 'sc': 'servicios'}
+
+    def _requerimiento(self, conn, req_id) -> tuple[dict, dict]:
+        r = conn.execute("SELECT * FROM requerimientos WHERE id=?",
+                         (req_id,)).fetchone()
+        if r is not None:
+            try:
+                return dict(r), self._proyecto(conn, r['proyecto_id'])
+            except ErrorMCP:
+                pass
+        raise ErrorMCP(f"no existe el requerimiento {req_id} (usa "
+                       "list_requirements)")
+
+    @staticmethod
+    def _cabecera_req(q: dict, n_lineas: int | None = None) -> dict:
+        from core import requerimientos as REQ
+        tipo = REQ.tipo_de_requerimiento(q)
+        d = {"requirement_id": q['id'], "number": q['numero'],
+             "date": q.get('fecha') or '', "category": q.get('categoria') or '',
+             "type": tipo, "type_name": Operaciones._TIPOS_REQ.get(tipo, tipo),
+             "state": q.get('estado') or 'abierto',
+             "has_tdr": bool((q.get('tdr') or '').strip())}
+        if n_lineas is not None:
+            d["lines"] = n_lineas
+        return d
+
+    def list_requirements(self, project_id: int):
+        from core.database import get_db
+        conn = get_db()
+        try:
+            proy = self._proyecto(conn, project_id)
+            reqs = [dict(r) for r in conn.execute(
+                "SELECT * FROM requerimientos WHERE proyecto_id=? ORDER BY "
+                "numero", (project_id,))]
+            n = dict(conn.execute(
+                "SELECT d.requerimiento_id, COUNT(*) FROM requerimiento_detalle d"
+                " JOIN requerimientos r ON r.id=d.requerimiento_id WHERE "
+                "r.proyecto_id=? GROUP BY d.requerimiento_id", (project_id,)
+            ).fetchall())
+        finally:
+            conn.close()
+        from core import clasificador
+        return {"project_id": project_id,
+                "can_write": not self.usuario.es_invitado
+                and (proy.get('estado') or '') == 'ejecutado',
+                "categories": list(clasificador.CATEGORIAS),
+                "requirements": [self._cabecera_req(q, n.get(q['id'], 0))
+                                 for q in reqs]}
+
+    def get_requirement(self, requirement_id: int):
+        from core import requerimientos as REQ
+        from core.database import get_db
+        from utils.formatting import monto_en_letras
+        conn = get_db()
+        try:
+            q, proy = self._requerimiento(conn, requirement_id)
+            tipo = REQ.tipo_de_requerimiento(q)
+            filas = REQ.get_detalle(requirement_id, tipo, conn=conn)
+            pid = proy['id']
+            presup = {x['recurso_id']: x['cantidad']
+                      for x in REQ._insumos_presupuesto_filas(pid, conn=conn)}
+            otros = REQ.requerido_acumulado(pid, excluir_req=requirement_id,
+                                            conn=conn)
+        finally:
+            conn.close()
+        precios = REQ.precio_por_recurso(pid)
+        lineas, total = [], 0.0
+        for f in filas:
+            rid = f.get('recurso_id')
+            pu = precios.get(rid, 0) if rid is not None else 0
+            parcial = round((f['cantidad'] or 0) * pu, 2)
+            total += parcial
+            d = {"resource_id": rid, "description": f['descripcion'],
+                 "unit": f['unidad'] or '', "quantity": f['cantidad'] or 0,
+                 "unit_price": pu, "partial": parcial}
+            if rid is not None and rid in presup:
+                d.update(budgeted=presup[rid],
+                         required_elsewhere=round(otros.get(rid, 0), 2),
+                         balance=round(presup[rid] - otros.get(rid, 0)
+                                       - (f['cantidad'] or 0), 2))
+            lineas.append(d)
+        moneda = proy.get('moneda') or 'Soles'
+        res = dict(self._cabecera_req(q), project_id=pid,
+                   project={"name": proy['nombre'],
+                            "location": proy.get('ubicacion') or '',
+                            "modality": proy.get('modalidad') or ''},
+                   notes=q.get('notas') or '', currency=moneda, lines=lineas,
+                   total=round(total, 2),
+                   total_in_words=monto_en_letras(round(total, 2), moneda),
+                   tdr=q.get('tdr') or '')
+        if any(_es_acero(x['description']) for x in lineas):
+            res["steel_bars"] = REQ.acero_varillas_por_diametro(pid)
+        return res
+
+    def create_requirement(self, project_id: int, category: str,
+                           lines: list | None = None, date: str = "",
+                           from_balance: bool = False, notes: str = ""):
+        import datetime as dt
+        from core import clasificador
+        from core import requerimientos as REQ
+        cat = next((c for c in clasificador.CATEGORIAS
+                    if c.lower() == category.strip().lower()), None)
+        if cat is None:
+            raise ErrorMCP("categoría desconocida; las válidas: "
+                           + ", ".join(clasificador.CATEGORIAS))
+        if date:
+            try:
+                dt.date.fromisoformat(date)
+            except ValueError:
+                raise ErrorMCP("date va como aaaa-mm-dd") from None
+        if not lines and not from_balance:
+            raise ErrorMCP("da lines o from_balance: true")
+        tipo = clasificador.tipo_de_categoria(cat)
+
+        def cambio(conn, proy):
+            insumos = {r['id']: dict(r) for r in conn.execute(
+                "SELECT DISTINCT r.id, r.descripcion, r.unidad, r.tipo FROM "
+                "acu_hojas a JOIN partidas p ON p.id=a.partida_id JOIN recursos r"
+                " ON r.id=a.recurso_id WHERE p.proyecto_id=?", (project_id,))}
+            filas = []
+            if from_balance:
+                filas = REQ.saldo_de_categoria(project_id, cat, conn=conn)
+            for n, x in enumerate(lines or []):
+                rid = x.get('resource_id')
+                if not x['quantity'] > 0:
+                    raise ErrorMCP(f"lines[{n}]: la cantidad debe ser mayor que 0")
+                if rid is not None:
+                    r = insumos.get(rid)
+                    if r is None:
+                        raise ErrorMCP(f"lines[{n}]: el insumo {rid} no está en "
+                                       "los ACU de este proyecto")
+                    if r['tipo'] == 'MO':
+                        raise ErrorMCP(f"lines[{n}]: la mano de obra no va por "
+                                       "requerimiento (se lleva por planilla)")
+                    if REQ._TIPO_CLASE.get(r['tipo']) != tipo:
+                        raise ErrorMCP(
+                            f"lines[{n}]: «{r['descripcion']}» es {r['tipo']} y "
+                            f"el requerimiento es de {self._TIPOS_REQ[tipo]}")
+                    filas = [f for f in filas if f.get('recurso_id') != rid]
+                    filas.append({'recurso_id': rid,
+                                  'descripcion': r['descripcion'],
+                                  'unidad': r['unidad'] or '',
+                                  'cantidad': REQ.redondear_para_pedido(
+                                      x['quantity'], r['unidad'])})
+                else:
+                    if not (x.get('description') or '').strip():
+                        raise ErrorMCP(f"lines[{n}]: da resource_id o "
+                                       "description")
+                    filas.append({'recurso_id': None,
+                                  'descripcion': x['description'].strip(),
+                                  'unidad': (x.get('unit') or '').strip(),
+                                  'cantidad': x['quantity']})
+            if not filas:
+                raise ErrorMCP(f"no queda nada por pedir en «{cat}»: todo lo "
+                               "presupuestado ya está en otros requerimientos")
+            rid = REQ.crear_requerimiento(project_id, date, cat, tipo, conn=conn)
+            if notes.strip():
+                conn.execute("UPDATE requerimientos SET notas=? WHERE id=?",
+                             (notes.strip(), rid))
+            REQ.save_detalle(rid, tipo, filas, conn=conn)
+            q = dict(conn.execute("SELECT * FROM requerimientos WHERE id=?",
+                                  (rid,)).fetchone())
+            return dict(self._cabecera_req(q, len(filas)), lines_detail=[
+                {"resource_id": f['recurso_id'], "description": f['descripcion'],
+                 "unit": f['unidad'], "quantity": f['cantidad']}
+                for f in filas[:300]])
+        return self._escribir('create_requirement', project_id, 'obra', cambio)
+
+    def set_requirement_tdr(self, requirement_id: int, text: str,
+                            replace: bool = False):
+        import json
+        from core import requerimientos as REQ
+        from core.ai_requerimientos import _separar_asunto
+        from core.database import get_db
+        conn = get_db()
+        try:
+            q, proy = self._requerimiento(conn, requirement_id)
+        finally:
+            conn.close()
+
+        def cambio(conn, _proy):
+            r = dict(conn.execute("SELECT estado, numero, tdr, tdr_datos FROM "
+                                  "requerimientos WHERE id=?",
+                                  (requirement_id,)).fetchone())
+            if r['estado'] == 'cerrado':
+                raise ErrorMCP("el requerimiento está cerrado; el usuario puede "
+                               "reabrirlo en Control de Obra")
+            if (r['tdr'] or '').strip() and not replace:
+                raise ErrorMCP("ya tiene TDR; léelo con get_requirement y pasa "
+                               "replace: true para reemplazarlo")
+            cuerpo, asunto = _separar_asunto(text)
+            try:
+                datos = json.loads(r['tdr_datos'] or '{}') or {}
+            except ValueError:
+                datos = {}
+            if asunto:
+                datos['asunto'] = asunto
+            datos.setdefault('numero', str(r['numero']))
+            REQ.guardar_tdr(requirement_id, cuerpo,
+                            json.dumps(datos, ensure_ascii=False), conn=conn)
+            return {"requirement_id": requirement_id, "subject": asunto,
+                    "chars": len(cuerpo)}
+        return self._escribir('set_requirement_tdr', proy['id'], 'obra', cambio)
 
     # ── Valorizaciones ───────────────────────────────────────────────────
     def _valorizacion(self, conn, val_id):
@@ -1930,13 +2449,21 @@ class Operaciones:
 
     # ── Reportes ─────────────────────────────────────────────────────────
     def export_report(self, project_id: int, report: str, path: str,
-                      overwrite: bool = False, cover: bool = True):
+                      overwrite: bool = False, cover: bool = True,
+                      sub_budget_id: int | None = None):
+        from core import reporte_sub
         from core.database import get_db
         conn = get_db()
         try:
             self._proyecto(conn, project_id)
+            if sub_budget_id and not conn.execute(
+                    "SELECT 1 FROM sub_presupuestos WHERE id=? AND proyecto_id=?",
+                    (sub_budget_id, project_id)).fetchone():
+                raise ErrorMCP(f"el proyecto no tiene el sub-presupuesto "
+                               f"{sub_budget_id} (usa project_info)")
         finally:
             conn.close()
+        sub = sub_budget_id
         if '\0' in path:
             raise ErrorMCP("ruta no válida")
         ruta = Path(path).expanduser()
@@ -1949,6 +2476,13 @@ class Operaciones:
             raise ErrorMCP("en Word hay: " + ", ".join(REPORTES_DOCX))
         if ext == '.xlsx' and report not in REPORTES_XLSX:
             raise ErrorMCP("en Excel hay: " + ", ".join(REPORTES_XLSX))
+        if sub is not None:
+            admite = {'.pdf': reporte_sub.TIPOS_PDF,
+                      '.xlsx': reporte_sub.TIPOS_EXCEL,
+                      '.docx': reporte_sub.TIPOS_WORD}[ext]
+            if report not in admite:
+                raise ErrorMCP("de un solo sub-presupuesto en "
+                               f"{ext[1:].upper()} hay: " + ", ".join(sorted(admite)))
         if not ruta.parent.is_dir():
             raise ErrorMCP(f"no existe la carpeta {ruta.parent}")
         if ruta.is_dir():
@@ -1973,18 +2507,21 @@ class Operaciones:
             if ext == '.pdf':
                 from core import pdf_reports
                 pdf_reports.generar_pdf_archivo(report, project_id, tmp,
-                                                with_cover=cover)
+                                                with_cover=cover, sub=sub)
             elif ext == '.docx':
                 from core import word_reports
-                word_reports.generar_word(report, project_id, tmp)
+                word_reports.generar_word(report, project_id, tmp, sub=sub)
             else:
                 from core import exporter
-                fn = {'presupuesto': exporter.exportar_presupuesto,
-                      'insumos': exporter.exportar_insumos,
+                con_sub = {} if sub is None else {'sub': sub}
+                fn = {'presupuesto': lambda i: exporter.exportar_presupuesto(
+                          i, **con_sub),
+                      'insumos': lambda i: exporter.exportar_insumos(i, **con_sub),
                       'insumos_sub': lambda i: exporter.exportar_insumos(
-                          i, por_sub=True),
-                      'acus': exporter.exportar_acus,
-                      'metrados': exporter.exportar_metrados,
+                          i, por_sub=True, **con_sub),
+                      'acus': lambda i: exporter.exportar_acus(i, **con_sub),
+                      'metrados': lambda i: exporter.exportar_metrados(
+                          i, **con_sub),
                       'gastos_generales': exporter.exportar_gastos_generales,
                       'formula_polinomica':
                           exporter.exportar_formula_polinomica,
@@ -2005,7 +2542,309 @@ class Operaciones:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        return {"path": str(ruta), "bytes": tam, "report": report}
+        res = {"path": str(ruta), "bytes": tam, "report": report}
+        if sub is not None:
+            res["sub_budget_id"] = sub
+        return res
+
+    # ── Catálogos, sub-partidas, cuadrillas y metrados (3.2.6) ───────────
+    def _ids_visibles(self, conn) -> set:
+        cond, par = self._visible_sql()
+        return {r[0] for r in conn.execute(
+            f"SELECT id FROM proyectos WHERE {cond}", par)}
+
+    _DONDE = {'proyecto': 'project', 'biblioteca': 'library',
+              'documento': 'site_document', 'insumo': 'resource',
+              'pie': 'footer_overhead'}
+
+    def where_used(self, resource_id: int | None = None, unit: str | None = None,
+                   library_id: int | None = None, limit: int = 200):
+        from core import catalogo_usos as cu
+        from core.database import get_db
+        if sum(x is not None for x in (resource_id, unit, library_id)) != 1:
+            raise ErrorMCP("da resource_id, unit o library_id (uno solo)")
+        conn = get_db()
+        try:
+            if resource_id is not None:
+                r = conn.execute("SELECT codigo FROM recursos WHERE id=?",
+                                 (resource_id,)).fetchone()
+                if r is None or r['codigo'] == 'SUBPARTIDA':
+                    raise ErrorMCP(f"no existe el insumo {resource_id} "
+                                   "(usa search_resources)")
+                filas = cu.usos_recurso(conn, resource_id)
+            elif library_id is not None:
+                if not conn.execute("SELECT 1 FROM biblioteca_cu WHERE id=?",
+                                    (library_id,)).fetchone():
+                    raise ErrorMCP(f"no existe library_id {library_id}")
+                filas = cu.usos_cu(conn, library_id)
+            else:
+                if not unit.strip():
+                    raise ErrorMCP("escribe la unidad")
+                filas = cu.usos_unidad(conn, unit)
+            visibles = self._ids_visibles(conn)
+        finally:
+            conn.close()
+        lectura = self.usuario.es_invitado
+        out = []
+        for f in filas:
+            if f['proyecto_id'] is not None and f['proyecto_id'] not in visibles:
+                continue            # proyectos de otro usuario: ni se nombran
+            d = {"where": self._DONDE.get(f['donde'], f['donde']),
+                 "lines": f.get('n', 1)}
+            if f['proyecto_id'] is not None:
+                d.update(project_id=f['proyecto_id'], project=f['proyecto'],
+                         editable=bool(f['editable']) and not lectura)
+            if f.get('partida_id'):
+                d.update(item_id=f['partida_id'], item=f['item'],
+                         subitem=bool(f.get('subpartida')))
+            elif f['donde'] == 'documento':
+                d["document"] = f['item']
+            elif f['donde'] in ('biblioteca', 'pie'):
+                d["group"] = f['item']
+            if f.get('cu_id'):
+                d["library_id"] = f['cu_id']
+            if f.get('recurso_id'):
+                d.update(resource_id=f['recurso_id'], code=f['item'])
+            d["description"] = f['descripcion']
+            out.append(d)
+        cuenta: dict = {}
+        for d in out:
+            cuenta[d['where']] = cuenta.get(d['where'], 0) + 1
+        res = {"total": len(out), "counts": cuenta, "uses": out[:limit]}
+        if library_id is not None:
+            res["note"] = ("una partida no guarda de qué CU salió: se reconoce "
+                           "por la misma descripción y unidad")
+        return res
+
+    def replace_resource(self, project_id: int, resource_id: int,
+                         new_resource_id: int, item_ids: list | None = None):
+        if resource_id == new_resource_id:
+            raise ErrorMCP("es el mismo insumo")
+
+        def cambio(conn, proy):
+            from core.catalogo_usos import _mover_lineas, cambia_reglas
+            from core.database import (_recalcular_pu, precio_recurso_en_proyecto,
+                                       unificar_precio_recurso)
+            viejo = conn.execute("SELECT * FROM recursos WHERE id=?",
+                                 (resource_id,)).fetchone()
+            nuevo = conn.execute("SELECT * FROM recursos WHERE id=?",
+                                 (new_resource_id,)).fetchone()
+            for r, n in ((viejo, resource_id), (nuevo, new_resource_id)):
+                if r is None or r['codigo'] == 'SUBPARTIDA':
+                    raise ErrorMCP(f"no existe el insumo {n} (usa search_resources)")
+            if viejo['tipo'] != nuevo['tipo']:
+                raise ErrorMCP(f"son de tipos distintos ({viejo['tipo']} y "
+                               f"{nuevo['tipo']}): quita uno con edit_acu y "
+                               "agrega el otro con set_acu")
+            if cambia_reglas(viejo['unidad'] or '', nuevo['unidad'] or ''):
+                raise ErrorMCP(f"«{viejo['unidad']}» y «{nuevo['unidad']}» no se "
+                               "calculan igual (cuadrilla, % o redondeo): quita "
+                               "uno con edit_acu y agrega el otro con set_acu")
+            filtro = f" AND p.proyecto_id={int(project_id)}"
+            if item_ids:
+                for n_, i in enumerate(item_ids):
+                    if self._partida(conn, i)[0]['proyecto_id'] != project_id:
+                        raise ErrorMCP(f"item_ids[{n_}]: la partida {i} no es "
+                                       "de este proyecto")
+                filtro += (" AND p.id IN ("
+                           + ",".join(str(int(i)) for i in item_ids) + ")")
+            precio = precio_recurso_en_proyecto(conn, project_id, new_resource_id)
+            if precio is None:
+                precio = nuevo['precio'] or 0
+            tocadas, n = _mover_lineas(conn, 'acu_items', 'partida_id',
+                                       resource_id, new_resource_id, filtro)
+            if not n:
+                raise ErrorMCP("ese insumo no está en el ACU de esas partidas"
+                               if item_ids else "ese insumo no se usa en el proyecto")
+            if not (nuevo['unidad'] or '').strip().startswith('%'):
+                tocadas |= set(unificar_precio_recurso(
+                    conn, project_id, new_resource_id, precio))
+            for i in tocadas:
+                _recalcular_pu(conn, i)
+            return {"resource_id": resource_id, "new_resource_id": new_resource_id,
+                    "new_description": nuevo['descripcion'],
+                    "lines": n, "items_updated": sorted(tocadas),
+                    "price": precio,
+                    "note": "el insumo nuevo entra con el precio que ya tenía "
+                            "en el proyecto o, si no estaba, el del catálogo; "
+                            "cámbialo con set_price. Si una partida ya lo "
+                            "tenía, las dos líneas se juntan en una"}
+        return self._escribir('replace_resource', project_id, 'presupuesto', cambio)
+
+    def _hojas_de(self, conn, project_id, item_ids, donde="item_ids"):
+        """Las partidas de `item_ids`; un título trae todas las suyas."""
+        arboles, out = {}, []
+        for n, i in enumerate(dict.fromkeys(item_ids)):
+            p = self._partida_de(conn, i, project_id, f"{donde}[{n}]")
+            if not p['es_titulo']:
+                out.append(i)
+                continue
+            sub = p['sub_presupuesto_id']
+            a = arboles.get(sub) or arboles.setdefault(
+                sub, estructura_ops.Arbol(conn, project_id, sub))
+            out += [h for h in a.descendientes(i) if not a.titulo.get(h)]
+        return list(dict.fromkeys(out))
+
+    def multiply_quantities(self, project_id: int, item_ids: list, factor: float):
+        if factor <= 0 or factor == 1:
+            raise ErrorMCP("el factor debe ser mayor que 0 y distinto de 1")
+
+        def cambio(conn, proy):
+            hojas = self._hojas_de(conn, project_id, item_ids)
+            bim = [i for i in hojas if self._filas_bim(conn, i)]
+            r = ops.multiplicar_metrados(
+                conn, [i for i in hojas if i not in bim], factor)
+            hechas = set(r['cambiadas']) | set(r['por_planilla'])
+            filas = {f['id']: f for f in conn.execute(
+                "SELECT id, item, metrado FROM partidas WHERE id IN ("
+                + ",".join("?" * len(hechas)) + ")", list(hechas))} if hechas else {}
+            return {"factor": factor,
+                    "changed": [{"item_id": i, "item": filas[i]['item'],
+                                 "quantity": filas[i]['metrado'],
+                                 "by": "planilla_row" if i in r['por_planilla']
+                                 else "quantity"}
+                                for i in hojas if i in filas],
+                    "skipped": [{"item_id": i, "reason": "planilla de acero"}
+                                for i in r['omitidas']]
+                    + [{"item_id": i, "reason": "metrado del modelo BIM"}
+                       for i in bim],
+                    "note": "a una partida con planilla se le agrega la fila "
+                            f"«Factor ×{factor:g}»; las filas que tenía no se tocan"}
+        return self._escribir('multiply_quantities', project_id, 'presupuesto',
+                              cambio)
+
+    _SEPARADOR = {'none': '', 'single': 'simple', 'thick': 'gruesa',
+                  'double': 'doble'}
+
+    def set_separator(self, project_id: int, item_ids: list, style: str):
+        def cambio(conn, proy):
+            for n, i in enumerate(item_ids):
+                self._partida_de(conn, i, project_id, f"item_ids[{n}]")
+            return {"style": style, "changed": ops.fijar_separador(
+                conn, item_ids, self._SEPARADOR[style])}
+        return self._escribir('set_separator', project_id, 'presupuesto', cambio)
+
+    # Sub-partidas (análisis auxiliares que se usan como un insumo).
+    def list_subitems(self, project_id: int, only_unused: bool = False):
+        from core import subpartidas as sp
+        from core.database import get_db
+        conn = get_db()
+        try:
+            self._proyecto(conn, project_id)
+            filas = sp.listar(conn, project_id)
+            rend = {r[0]: r[1] for r in conn.execute(   # sub-partidas: incluidas
+                "SELECT id, rendimiento FROM partidas WHERE proyecto_id=? AND "
+                "es_subanalisis=1", (project_id,))}
+            out = []
+            for f in filas:
+                if only_unused and f['n_usos']:
+                    continue
+                out.append({"subitem_id": f['id'], "item": f['item'],
+                            "description": f['descripcion'],
+                            "unit": f['unidad'] or '',
+                            "unit_price": f['precio_unitario'] or 0,
+                            "performance": rend.get(f['id']) or 0,
+                            "used_by": [{"item_id": u['id'], "item": u['item'],
+                                         "description": u['descripcion']}
+                                        for u in sp.usos(conn, f['id'])[:20]],
+                            "uses": f['n_usos']})
+        finally:
+            conn.close()
+        return {"total": len(out), "subitems": out,
+                "note": "su ACU se lee y se edita con get_acu, set_acu y "
+                        "edit_acu (item_id = subitem_id); entran en un ACU con "
+                        "set_acu resources: [{subitem_id, quantity}]"}
+
+    def create_subitem(self, project_id: int, description: str | None = None,
+                       unit: str = "", performance: float = 0,
+                       library_id: int | None = None,
+                       from_item_id: int | None = None,
+                       library_prices: str | None = None):
+        if sum(x is not None for x in (description, library_id,
+                                       from_item_id)) != 1:
+            raise ErrorMCP("da description (vacía), library_id o from_item_id "
+                           "(uno solo)")
+
+        def cambio(conn, proy):
+            from core import subpartidas as sp
+            try:
+                if library_id is not None:
+                    if not conn.execute("SELECT 1 FROM biblioteca_cu WHERE id=?",
+                                        (library_id,)).fetchone():
+                        raise ErrorMCP(f"no existe library_id {library_id}")
+                    sid = sp.crear_desde_biblioteca(
+                        conn, project_id, library_id,
+                        self._solo_estructura(proy, library_prices, True))
+                elif from_item_id is not None:
+                    self._partida(conn, from_item_id)       # visible
+                    sid = sp.crear_desde_partida(conn, project_id, from_item_id)
+                else:
+                    sid = sp.crear(conn, project_id, description, unit,
+                                   performance)
+            except ValueError as e:
+                raise ErrorMCP(str(e)) from None
+            r = conn.execute("SELECT item, descripcion, unidad, precio_unitario "
+                             "FROM partidas WHERE id=?", (sid,)).fetchone()
+            return {"subitem_id": sid, "item": r['item'],
+                    "description": r['descripcion'], "unit": r['unidad'] or '',
+                    "unit_price": r['precio_unitario'] or 0}
+        return self._escribir('create_subitem', project_id, 'presupuesto', cambio)
+
+    def purge_subitems(self, project_id: int, subitem_ids: list | None = None):
+        def cambio(conn, proy):
+            from core import subpartidas as sp
+            libres = {f['id']: f for f in sp.no_usadas(conn, project_id)}
+            pedidas = list(dict.fromkeys(subitem_ids or libres))
+            omitidas = []
+            for i in pedidas:
+                if i not in libres:
+                    es = conn.execute(
+                        "SELECT 1 FROM partidas WHERE id=? AND proyecto_id=? AND "
+                        "es_subanalisis=1", (i, project_id)).fetchone()
+                    omitidas.append({"subitem_id": i, "reason":
+                                     "la usa algún ACU" if es else
+                                     "no es una sub-partida de este proyecto"})
+            borradas = sp.purgar(conn, project_id,
+                                 [i for i in pedidas if i in libres])
+            return {"deleted": [{"subitem_id": i, "item": libres[i]['item'],
+                                 "description": libres[i]['descripcion']}
+                                for i in borradas],
+                    "skipped": omitidas}
+        return self._escribir('purge_subitems', project_id, 'presupuesto', cambio)
+
+    def get_crews(self, project_id: int):
+        from core import cuadrillas as cq
+        from core.database import get_db
+        conn = get_db()
+        try:
+            self._proyecto(conn, project_id)
+            par = cq.parametros(conn, project_id).a_dict()
+            cats = cq.listar_categorias(conn, project_id)
+            cuads = [dict(q, miembros=cq.miembros(conn, q['id']))
+                     for q in cq.listar_cuadrillas(conn, project_id)]
+        finally:
+            conn.close()
+        return {
+            "fsr_parameters": par,
+            "categories": [{"category_id": c['id'], "resource_id": c['recurso_id'],
+                            "description": c['descripcion'],
+                            "nominal_wage": c['salario_nominal'],
+                            "fsr": c['fsr'], "real_wage": c['salario_real'],
+                            "manual_fsr": c['fsr_manual'] is not None,
+                            "source": c['procedencia'] or '',
+                            "error": c['error'] or '',
+                            "in_crews": c['n_cuadrillas']} for c in cats],
+            "crews": [{"crew_id": q['id'], "resource_id": q['recurso_id'],
+                       "description": q['descripcion'], "cost_per_day": q['costo'],
+                       "used_in_items": q['n_usos'],
+                       "members": [{"category_id": m['categoria_id'],
+                                    "description": m['descripcion'],
+                                    "quantity": m['cantidad'],
+                                    "real_wage": m['salario_real']}
+                                   for m in q['miembros']]} for q in cuads],
+            "note": "cada categoría y cada cuadrilla es un insumo MO en «jor»: "
+                    "entra en un ACU con set_acu (resource_id, crew). Se crean "
+                    "y editan en la app (Agregar recursos ▸ Cuadrillas (FSR))"}
 
     # ── BIM (core.bim_modelo; import perezoso) ───────────────────────────
     @staticmethod
@@ -2161,6 +3000,11 @@ class Operaciones:
         if not ids:
             raise ErrorMCP("la partida no tiene elementos vinculados")
         return ids
+
+
+def _es_acero(descripcion: str) -> bool:
+    from core.ai_requerimientos import _es_acero as es
+    return es(descripcion)
 
 
 def _ciclo(grafo: dict, desde) -> list | None:

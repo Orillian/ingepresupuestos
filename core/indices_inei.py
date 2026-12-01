@@ -19,9 +19,37 @@ INEI 2026" de Delphin Express.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from core.database import get_db
+
+
+# ── Códigos de índice ────────────────────────────────────────────────────────
+# Casi todos son dos dígitos, pero la RJ 016-2026-INEI creó el **47-1** («Mano
+# de obra de alta especialización (incluye leyes sociales)», art. 7), que va
+# con su guion en las tablas. Los lectores lo descartaban (no es `isdigit`) o,
+# peor, lo recortaban a «47» y su valor pisaba el de la mano de obra común.
+# UNA sola regla para todos los que leen o validan un código: esta.
+_RE_CODIGO = re.compile(r'^\s*(\d{1,2})(?:\.0+)?(?:\s*-\s*(\d)(?!\d))?')
+
+
+def codigo_iu(valor) -> str:
+    """Forma canónica de un código: 7 → '07', '7.0' → '07', '47 - 1' → '47-1'.
+    Lo que no empieza por un código se devuelve como venía (sin espacios).
+    Tolera colas de texto («01 - Aceite» → '01')."""
+    t = str(valor if valor is not None else '').strip()
+    m = _RE_CODIGO.match(t)
+    if not m:
+        return t
+    base = f"{int(m.group(1)):02d}"
+    return f"{base}-{m.group(2)}" if m.group(2) else base
+
+
+def es_codigo_iu(valor) -> bool:
+    """¿Es un código completo y nada más? ('07', '47-1'; no '01 - Aceite')."""
+    t = str(valor if valor is not None else '').strip()
+    return bool(re.fullmatch(r'\d{1,2}(?:\s*-\s*\d)?', t))
 
 
 # ── Series de índices unificados ─────────────────────────────────────────────
@@ -213,10 +241,10 @@ AREAS_INEI: list[tuple[str, str]] = [
 # ── Semilla del catálogo ─────────────────────────────────────────────────────
 # La semilla corre UNA vez por serie y por versión. Subir este número al
 # corregir o ampliar los datos oficiales: solo entonces se vuelve a sembrar.
-SEED_VERSION = 2
+SEED_VERSION = 3          # 3: el 47-1 de la RJ 016-2026-INEI (#74)
 # Sube al regenerar `indices_inei_valores.json.gz` con más meses: es lo
 # que hace que una instalación ya existente reciba lo nuevo.
-VALORES_VERSION = 2
+VALORES_VERSION = 3       # 3: el 47-1 y agosto de 2026 (#74)
 
 
 def _seed_de(serie: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
@@ -302,14 +330,14 @@ def _sembrar_valores(conn, serie: str) -> int:
     if int((row['valor'] if row else 0) or 0) >= VALORES_VERSION:
         return 0
     bloque = (_valores_oficiales().get('series') or {}).get(serie) or {}
-    n = 0
-    for f in _filas_de_bloque(serie, bloque):
-        conn.execute(
-            "INSERT OR IGNORE INTO indices_inei_valores "
-            "(codigo, serie, anio, mes, area, valor) VALUES (?,?,?,?,?,?)",
-            (f['codigo'], serie, f['anio'], f['mes'], f['area'], f['valor'])
-        )
-        n += 1
+    filas = [(f['codigo'], serie, f['anio'], f['mes'], f['area'], f['valor'])
+             for f in _filas_de_bloque(serie, bloque)]
+    # Un solo executemany: fila por fila eran ~36 000 execute en el primer
+    # arranque (benchmark del 29-11-2026).
+    conn.executemany(
+        "INSERT OR IGNORE INTO indices_inei_valores "
+        "(codigo, serie, anio, mes, area, valor) VALUES (?,?,?,?,?,?)", filas)
+    n = len(filas)
     conn.execute(
         "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES (?,?)",
         (clave, str(VALORES_VERSION))
@@ -342,6 +370,11 @@ def refrescar_valores_oficiales(conn=None) -> int:
         if row and str(row['valor'] or '') == '1':
             return 0
         n = 0
+        # Lo guardado, leído de UNA vez: consultar valor por valor eran ~72 000
+        # SELECT en el primer arranque (benchmark del 29-11-2026).
+        guardado = {(r[0], r[1], r[2], r[3], r[4]): r[5] for r in conn.execute(
+            "SELECT codigo, serie, anio, mes, area, valor FROM indices_inei_valores")}
+        cambios = []
         for serie, bloque in (_valores_oficiales().get('series') or {}).items():
             areas = bloque.get('areas') or []
             for periodo, codigos in (bloque.get('datos') or {}).items():
@@ -353,17 +386,14 @@ def refrescar_valores_oficiales(conn=None) -> int:
                     for i, valor in enumerate(valores):
                         if valor is None or i >= len(areas):
                             continue
-                        cur = conn.execute(
-                            "SELECT valor FROM indices_inei_valores WHERE "
-                            "codigo=? AND serie=? AND anio=? AND mes=? AND area=?",
-                            (codigo, serie, anio, mes, areas[i])).fetchone()
-                        if cur is None or abs(cur['valor'] - float(valor)) < 0.005:
+                        cur = guardado.get((codigo, serie, anio, mes, areas[i]))
+                        if cur is None or abs(cur - float(valor)) < 0.005:
                             continue
-                        conn.execute(
-                            "UPDATE indices_inei_valores SET valor=? WHERE "
-                            "codigo=? AND serie=? AND anio=? AND mes=? AND area=?",
-                            (float(valor), codigo, serie, anio, mes, areas[i]))
-                        n += 1
+                        cambios.append((float(valor), codigo, serie, anio, mes, areas[i]))
+        conn.executemany(
+            "UPDATE indices_inei_valores SET valor=? WHERE "
+            "codigo=? AND serie=? AND anio=? AND mes=? AND area=?", cambios)
+        n += len(cambios)
         # La base Julio 1992 dejó de existir en diciembre de 2025: cualquier
         # valor suyo posterior es residuo de un import viejo y confunde al
         # mirar el histórico.
@@ -386,12 +416,9 @@ def refrescar_valores_oficiales(conn=None) -> int:
 def _norm_codigo(codigo) -> str:
     """Normaliza a la forma canónica del INEI: dos dígitos, '7' → '07'."""
     s = str(codigo or '').strip()
-    if not s.isdigit():
-        raise ValueError("El código debe ser numérico (01 a 99).")
-    n = int(s)
-    if not (0 <= n <= 99):
-        raise ValueError("El código debe estar entre 00 y 99.")
-    return f"{n:02d}"
+    if not es_codigo_iu(s):
+        raise ValueError("El código debe ser numérico (01 a 99, o como 47-1).")
+    return codigo_iu(s)
 
 
 def catalogo(incluir_inactivos: bool = False, conn=None,
@@ -557,7 +584,8 @@ def asegurar_codigos(codigos, nombres: dict | None = None, conn=None,
             ).fetchone()
             if ya:
                 continue
-            nombre = str(nombres.get(cod) or '').strip() or f"Índice {cod}"
+            nombre = (str(nombres.get(cod) or '').strip()
+                      or dict(_seed_de(serie)[0]).get(cod) or f"Índice {cod}")
             conn.execute(
                 "INSERT INTO indices_inei (codigo, serie, nombre, activo)"
                 " VALUES (?,?,?,1)", (cod, serie, nombre)
@@ -745,7 +773,7 @@ def guardar_valores(rows: list[dict]) -> tuple[int, int]:
         por_serie: dict[str, set] = {}
         nombres_por_serie: dict[str, dict] = {}
         for r in rows:
-            cod = str(r.get('codigo') or '').strip().zfill(2)
+            cod = codigo_iu(r.get('codigo'))
             s = r.get('serie') or serie_de(r.get('anio'), r.get('mes'))
             por_serie.setdefault(s, set()).add(cod)
             if r.get('nombre'):
@@ -755,7 +783,7 @@ def guardar_valores(rows: list[dict]) -> tuple[int, int]:
 
         for r in rows:
             try:
-                codigo = str(r.get('codigo') or '').strip().zfill(2)[:2]
+                codigo = codigo_iu(r.get('codigo'))
                 anio = int(r.get('anio') or 0)
                 mes = int(r.get('mes') or 0)
                 area = str(r.get('area') or '01')
@@ -940,10 +968,10 @@ def _importar_oficial(wb, serie_forzada: str | None = None) -> dict | None:
                 cod_raw = fila[col_cod]
                 if cod_raw is None:
                     continue
-                s = str(cod_raw).strip().replace('.0', '')
-                if not s.isdigit() or not (1 <= int(s) <= 99):
+                s = str(cod_raw).strip()
+                if not _RE_CODIGO.fullmatch(s) or codigo_iu(s)[:2] == '00':
                     continue
-                codigo = s.zfill(2)
+                codigo = codigo_iu(s)
                 for col, area in cols_area.items():
                     if col >= len(fila):
                         continue
@@ -998,11 +1026,11 @@ def _relacion_del_libro(wb) -> dict[str, str]:
                 cod, nom = c[a], c[b]
                 if cod is None or nom is None:
                     continue
-                s = str(cod).strip().replace('.0', '')
-                if _re.fullmatch(r'\d{1,3}', s):
+                s = str(cod).strip()
+                if _RE_CODIGO.fullmatch(s):
                     n = ' '.join(str(nom).split())
                     if n and not _re.fullmatch(r'[\d.,]+', n):
-                        out[s.zfill(2)] = _re.sub(r'\s*\([a-z]\)\s*$', '', n)
+                        out[codigo_iu(s)] = _re.sub(r'\s*\([a-z]\)\s*$', '', n)
         if out:
             return out
     return {}
@@ -1137,8 +1165,8 @@ def _importar_libre(wb, area: str, anio_override: int | None,
         m = re.match(r'^(\d{1,2})', cod_str)
         if not m:
             continue
-        codigo = m.group(1).zfill(2)
-        if not (1 <= int(codigo) <= 99):
+        codigo = codigo_iu(cod_str)     # '47-1' no es el 47
+        if not (1 <= int(codigo[:2]) <= 99):
             continue
 
         # Nombre del índice, para poder dar de alta los que el catálogo no
@@ -1302,12 +1330,12 @@ def importar_pdf_resolucion(filepath: str, serie: str | None = None) -> dict:
     rows: list[dict] = []
     ignorados = 0
     codigos: set[str] = set()
-    fila_re = re.compile(r'^\s*(\d{1,2})\s+((?:(?:[\d.]+,\d+|\(\*\))\s*)+)$')
+    fila_re = re.compile(r'^\s*(\d{1,2}(?:\s*-\s*\d)?)\s+((?:(?:[\d.]+,\d+|\(\*\))\s*)+)$')
     for linea in txt.splitlines():
         f = fila_re.match(linea)
         if not f:
             continue
-        codigo = f.group(1).zfill(2)
+        codigo = codigo_iu(f.group(1))
         celdas = f.group(2).split()
         if len(celdas) < 4:      # una fila de índices trae 6 o 13 columnas
             continue
@@ -1492,9 +1520,9 @@ def importar_html_elperuano(url: str, serie: str | None = None,
     codigos: set[str] = set()
     for fila in re.findall(r'<tr.*?</tr>', max(tablas, key=len), re.S | re.I):
         cs = celdas(fila)
-        if len(cs) < 2 or not cs[0].strip().isdigit():
+        if len(cs) < 2 or not es_codigo_iu(cs[0]):
             continue                      # cabecera «Cód. 1 2 3…» y ruido
-        codigo = cs[0].strip().zfill(2)
+        codigo = codigo_iu(cs[0])
         for i, bruto in enumerate(cs[1:], start=1):
             v = bruto.strip()
             if not v or '(*)' in v:

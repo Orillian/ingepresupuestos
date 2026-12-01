@@ -580,7 +580,7 @@ class BibliotecaView(CatalogoTablaMixin, QWidget):
             "FROM biblioteca_cu WHERE id=?", (cu_id,)
         ).fetchone()
         items = conn.execute(
-            """SELECT i.cuadrilla, i.cantidad,
+            """SELECT i.cuadrilla, i.cantidad, i.desperdicio,
                       r.codigo, r.descripcion, r.tipo, r.unidad
                FROM biblioteca_acu_items i
                JOIN recursos r ON r.id = i.recurso_id
@@ -646,7 +646,11 @@ class BibliotecaView(CatalogoTablaMixin, QWidget):
             it_q.setFlags(flag)
             self.tbl_acu.setItem(row, 4, it_q)
 
-            it_n = QTableWidgetItem(f"{cant_v:.4f}".rstrip('0').rstrip('.') or '0')
+            txt_n = f"{cant_v:.4f}".rstrip('0').rstrip('.') or '0'
+            if r['desperdicio']:
+                # Neta + desperdicio, como en el ACU del proyecto (issue #59).
+                txt_n += f"  (+{float(r['desperdicio']):g} %)"
+            it_n = QTableWidgetItem(txt_n)
             it_n.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             it_n.setFlags(flag)
             self.tbl_acu.setItem(row, 5, it_n)
@@ -692,14 +696,15 @@ class BibliotecaView(CatalogoTablaMixin, QWidget):
         new_id = cur.lastrowid
         # Duplicar también los items ACU si los tiene
         items = conn.execute(
-            "SELECT recurso_id, cuadrilla, cantidad FROM biblioteca_acu_items "
+            "SELECT recurso_id, cuadrilla, cantidad, desperdicio FROM biblioteca_acu_items "
             "WHERE cu_id=?", (cu_id,)
         ).fetchall()
         for it in items:
             conn.execute(
-                "INSERT INTO biblioteca_acu_items (cu_id, recurso_id, cuadrilla, cantidad) "
-                "VALUES (?,?,?,?)",
-                (new_id, it['recurso_id'], it['cuadrilla'], it['cantidad'])
+                "INSERT INTO biblioteca_acu_items (cu_id, recurso_id, cuadrilla, cantidad,"
+                " desperdicio) VALUES (?,?,?,?,?)",
+                (new_id, it['recurso_id'], it['cuadrilla'], it['cantidad'],
+                 it['desperdicio'] or 0)
             )
         conn.commit()
         conn.close()
@@ -730,6 +735,11 @@ class BibliotecaView(CatalogoTablaMixin, QWidget):
         finally:
             conn.close()
         self.cargar()
+
+    def _donde_se_usa_id(self, cu_id: int):
+        """Partidas de proyectos que salieron de este CU (#70)."""
+        from views.catalogo_usos_dialog import donde_se_usa_cu
+        donde_se_usa_cu(self, cu_id).exec()
 
     def _on_double_click(self, row: int, _col: int):
         cu_id = self._rid_at(row)

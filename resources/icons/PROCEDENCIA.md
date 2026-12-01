@@ -2,7 +2,7 @@
 
 ## Set actual — `elementary/24/`
 
-61 archivos (48 SVG · 11 PNG · 2 ICO).
+70 archivos (56 SVG · 11 PNG · 2 ICO · 1 ICNS).
 
 | Contenido | Origen | Licencia |
 |---|---|---|
@@ -47,6 +47,23 @@ equivalente del upstream actual, que ya es GPL-3.0.
   disquete, y es a color; este va en un solo tono (`currentColor`) para
   colorearlo con `icon_colored`. Dibujado para el proyecto. © Marco Sumari,
   GPL-3.0-or-later.
+- `recalcular.svg`, `niveles.svg`, `ir-seleccion.svg` — Recalcular, «Mostrar
+  hasta el nivel…» e «Ir a la selección» en la barra del árbol (issue #47,
+  30 nov 2026). Eran los glifos «⟳», «≡» y «◎», que Inter no trae: cada
+  sistema los dibujaba con otra fuente o no los dibujaba. Un solo tono
+  (`currentColor`), en blanco con `icon_colored`. Dibujados para el
+  proyecto. © Marco Sumari, GPL-3.0-or-later.
+
+## Traídos de elementary/icons (upstream)
+
+- `format-justify-left.svg`, `format-justify-center.svg`,
+  `format-justify-right.svg`, `format-justify-fill.svg` — alineación en las
+  barras de Especificaciones y Memoria descriptiva (3.2.8, 30 nov 2026).
+  Eran los glifos «≡←», «≡≡», «≡→» y «≣», que Inter no trae. Son los
+  `format-justify-*-symbolic` de [elementary/icons](https://github.com/elementary/icons)
+  (copia tomada del paquete gtk-common-themes), © elementary, Inc. y
+  colaboradores, GPL-3.0-or-later; único cambio: el relleno `#666` pasó a
+  `currentColor` para colorearlos con `icon_colored`.
 
 ## Otras carpetas
 

@@ -57,7 +57,8 @@ REPORTES = ("presupuesto", "resumen", "gastos_generales", "insumos",
             "insumos_sub", "acus", "metrados", "especificaciones",
             "memoria_descriptiva", "presupuesto_cerrado", "cronograma",
             "cronograma_valorizado", "cronograma_adquisiciones",
-            "cronograma_curva_s", "formula_polinomica", "completo")
+            "cronograma_curva_s", "formula_polinomica", "presupuesto_formula",
+            "completo")
 REPORTES_XLSX = ("presupuesto", "insumos", "insumos_sub", "acus", "metrados",
                  "gastos_generales", "formula_polinomica", "completo")
 REPORTES_DOCX = ("resumen", "especificaciones", "memoria_descriptiva")
@@ -83,7 +84,9 @@ HERRAMIENTAS: list[dict] = [
                          ("project_id",))},
     {"name": "get_acu", "lee": True,
      "description": "Análisis de costo unitario de una partida: rendimiento, "
-                    "insumos con cuadrilla, cantidad, precio y parcial.",
+                    "insumos con cuadrilla, cantidad, precio y parcial. "
+                    "`quantity` es la neta; con `waste_pct` (desperdicio) el "
+                    "parcial usa `quantity_with_waste`.",
      "inputSchema": _obj({"item_id": _PART}, ("item_id",))},
     {"name": "search_library", "lee": True,
      "description": "Busca en la biblioteca de costos unitarios (partidas "
@@ -167,8 +170,9 @@ HERRAMIENTAS: list[dict] = [
                       "width": _NUM, "height": _NUM})},
      }, ("item_id",))},
     {"name": "set_acu", "lee": False,
-     "description": "Cambia el ACU de una partida: rendimiento, insumos del "
-                    "catálogo (`resource_id`), o copia el de `library_id`. "
+     "description": "Cambia el ACU de una partida (o de una sub-partida): "
+                    "rendimiento, insumos del catálogo (`resource_id`), "
+                    "sub-partidas (`subitem_id`), o copia el de `library_id`. "
                     "Con cuadrilla la cantidad se deriva. Si ya hay insumos, "
                     "`mode` dice si se agregan o se reemplazan.",
      "inputSchema": _obj({
@@ -181,8 +185,11 @@ HERRAMIENTAS: list[dict] = [
          "mode": {"type": "string", "enum": ["append", "replace"]},
          "resources": {"type": "array", "minItems": 1, "maxItems": 200,
                        "items": _obj({
-                           "resource_id": _ID, "crew": _POS,
-                           "quantity": _POS}, ("resource_id",))},
+                           "resource_id": _ID,
+                           "subitem_id": dict(_ID, description=
+                               "Sub-partida del proyecto (list_subitems), con "
+                               "quantity; en vez de resource_id."),
+                           "crew": _POS, "quantity": _POS})},
      }, ("item_id",))},
     {"name": "edit_items", "lee": False,
      "description": "Cambia la descripción o la unidad de títulos y partidas.",
@@ -215,13 +222,17 @@ HERRAMIENTAS: list[dict] = [
          "item_ids": {"type": "array", "minItems": 1, "maxItems": 500,
                       "items": _ID}}, ("project_id", "item_ids"))},
     {"name": "edit_acu", "lee": False,
-     "description": "Cambia la cuadrilla o la cantidad de insumos que YA están en "
-                    "el ACU (`changes`), o los quita (`remove`). Para agregar, "
-                    "set_acu.",
+     "description": "Cambia la cuadrilla, la cantidad o el % de desperdicio "
+                    "(`waste_pct`, solo materiales y subcontratos) de insumos "
+                    "que YA están en el ACU (`changes`), o los quita "
+                    "(`remove`). Para agregar, set_acu.",
      "inputSchema": _obj({
          "item_id": _PART,
          "changes": {"type": "array", "minItems": 1, "maxItems": 200,
-                     "items": _obj(dict(_REF_ACU, crew=_POS, quantity=_POS))},
+                     "items": _obj(dict(_REF_ACU, crew=_POS, quantity=_POS,
+                                        waste_pct={"type": "number",
+                                                   "minimum": 0,
+                                                   "maximum": 100}))},
          "remove": {"type": "array", "minItems": 1, "maxItems": 200,
                     "items": _obj(_REF_ACU)}}, ("item_id",))},
     {"name": "update_project", "lee": False,
@@ -229,6 +240,8 @@ HERRAMIENTAS: list[dict] = [
                     "jornada ni estado.",
      "inputSchema": _obj({
          "project_id": _PID, "name": dict(_TXT, minLength=1), "client": _TXT,
+         "site_manager": dict(_TXT, description="Administrador de la obra, si no "
+                                                "es el cliente."),
          "location": _TXT, "sub_budget": _TXT,
          "cost_date": dict(_TXT, description="dd/mm/aaaa"),
          "term_days": {"type": "integer", "minimum": 1, "maximum": 10000},
@@ -255,8 +268,12 @@ HERRAMIENTAS: list[dict] = [
                          ("project_id", "resource_id", "price"))},
     {"name": "set_schedule", "lee": False,
      "description": "Duración (días), inicio y predecesoras de partidas en el "
-                    "cronograma. `durations_from_quantities` calcula las "
-                    "duraciones como ⌈metrado / rendimiento⌉.",
+                    "cronograma; las predecesoras van por item_id (no por "
+                    "número de fila) y todo el cronograma cabe en una llamada. "
+                    "`durations_from_quantities` calcula las duraciones como "
+                    "⌈metrado / rendimiento⌉. Un ciclo nuevo se rechaza; "
+                    "responde `warnings` si el fin pasa del plazo, si quedan "
+                    "partidas sin duración o si ya había ciclos.",
      "inputSchema": _obj({
          "project_id": _PID, "durations_from_quantities": _BOOL,
          "tasks": {"type": "array", "minItems": 1, "maxItems": 2000,
@@ -286,18 +303,32 @@ HERRAMIENTAS: list[dict] = [
     # ── Especificaciones, memoria, gastos, fórmula, obra ─────────────────
     {"name": "get_specs", "lee": True,
      "description": "Especificaciones técnicas. Sin item_ids: qué partidas "
-                    "tienen y cuáles no. Con item_ids: su texto.",
+                    "tienen y cuáles no (paginado: offset/limit, next_offset). "
+                    "Con item_ids: además su texto. title_item_id: solo las "
+                    "partidas que cuelgan de ese título. with_acu (por defecto "
+                    "sí con item_ids, only_missing o title_item_id): unidad, "
+                    "metrado, rendimiento y los insumos de su ACU por tipo "
+                    "(MO/MAT/EQ/SC, sin precios, con los de sus sub-partidas): "
+                    "todo lo necesario para redactar un título en una sola "
+                    "llamada. Con ACU, como mucho 40 por página.",
      "inputSchema": _obj({"project_id": _PID,
                           "item_ids": {"type": "array", "minItems": 1,
                                        "maxItems": 30, "items": _PART},
+                          "title_item_id": dict(_ID, description=(
+                              "Título (list_items): sus partidas, a cualquier "
+                              "profundidad.")),
+                          "with_acu": _BOOL,
                           "only_missing": _BOOL, "offset": _DESDE, "limit": _LIMITE}, ("project_id",))},
     {"name": "set_specs", "lee": False, "destruye": True,
      "description": "Escribe especificaciones técnicas en texto plano (sin "
                     "markdown; cada sección con su título en mayúsculas en una "
                     "línea: «1. DESCRIPCIÓN»; toda línea solo en mayúsculas "
-                    "sale en negrita). Lee antes get_acu: materiales y "
-                    "equipos deben ser los de la partida. No pisa un texto "
-                    "existente sin `replace: true`.",
+                    "sale en negrita; los insumos en líneas «- …»). Lee antes "
+                    "get_specs con with_acu: materiales y equipos deben ser los "
+                    "de la partida. Hasta 30 por llamada. No pisa un texto "
+                    "existente sin `replace: true`. Guarda igual, pero devuelve "
+                    "`warnings` por partida si no tiene ACU o si MATERIALES o "
+                    "EQUIPOS nombran insumos que su ACU no tiene.",
      "inputSchema": _obj({"project_id": _PID, "specs": {
          "type": "array", "minItems": 1, "maxItems": 30, "items": _obj({
              "item_id": _PART,
@@ -305,11 +336,20 @@ HERRAMIENTAS: list[dict] = [
              ("item_id", "text"))},
          "replace": _BOOL, "discard_images": _BOOL}, ("project_id", "specs"))},
     {"name": "get_memoria", "lee": True,
-     "description": "Memoria descriptiva del proyecto, en texto.",
-     "inputSchema": _obj({"project_id": _PID}, ("project_id",))},
+     "description": "Memoria descriptiva del proyecto, en texto, y (salvo "
+                    "with_context: false) todo lo necesario para redactarla en "
+                    "una llamada: datos generales, ubicación, modalidad, plazo, "
+                    "notas, sub-presupuestos, títulos de nivel 1 y 2 con sus "
+                    "montos, el pie impreso (CD, gastos, utilidad, impuesto, "
+                    "total y total en letras) y las 25 partidas de mayor monto.",
+     "inputSchema": _obj({"project_id": _PID, "with_context": _BOOL},
+                         ("project_id",))},
     {"name": "set_memoria", "lee": False, "destruye": True,
      "description": "Escribe la memoria descriptiva (texto plano, secciones "
-                    "«1. …» en mayúsculas). No la pisa sin `replace: true`.",
+                    "«1. …» en mayúsculas). No la pisa sin `replace: true`. "
+                    "Guarda igual, pero devuelve `warnings` si una línea de "
+                    "«presupuesto total», «monto total»… cita un monto que no "
+                    "es ninguno del presupuesto.",
      "inputSchema": _obj({"project_id": _PID,
                           "text": {"type": "string", "minLength": 1,
                                    "maxLength": 100000},
@@ -362,9 +402,12 @@ HERRAMIENTAS: list[dict] = [
              "area": {"type": "string", "pattern": "[0-9]{2}"}}),
          "replace": _BOOL, "preview": _BOOL}, ("project_id",))},
     {"name": "get_schedule", "lee": True,
-     "description": "Cronograma: duración, predecesoras (por gantt_row), inicio y fin "
-                    "(día calendario de obra) y ruta crítica. La duración va en "
-                    "días laborables.",
+     "description": "Cronograma: de cada partida, su título, unidad, metrado, "
+                    "rendimiento y duración calculada (⌈metrado / "
+                    "rendimiento⌉), la duración programada, predecesoras (por "
+                    "gantt_row y por item_id), inicio y fin (día calendario de "
+                    "obra) y ruta crítica; y el plazo del proyecto. La duración "
+                    "va en días laborables.",
      "inputSchema": _obj({"project_id": _PID, "offset": _DESDE,
                           "limit": _LIMITE}, ("project_id",))},
     {"name": "s_curve", "lee": True,
@@ -381,6 +424,53 @@ HERRAMIENTAS: list[dict] = [
      "inputSchema": _obj({"valuation_id": _ID, "only_executed": _BOOL,
                           "offset": _DESDE, "limit": _LIMITE},
                          ("valuation_id",))},
+    {"name": "list_requirements", "lee": True,
+     "description": "Requerimientos de obra (Control de Obra) del proyecto: "
+                    "número, fecha, categoría, tipo (mat/eq/sc), estado "
+                    "(abierto/cerrado), líneas y si tiene TDR; y las categorías "
+                    "válidas para crear uno.",
+     "inputSchema": _obj({"project_id": _PID}, ("project_id",))},
+    {"name": "get_requirement", "lee": True,
+     "description": "Detalle de un requerimiento: sus líneas con P.U. del "
+                    "proyecto, parcial, lo presupuestado, lo pedido en otros "
+                    "requerimientos y el saldo; total y total en letras, el "
+                    "TDR guardado y, si pide acero, el desglose en varillas de "
+                    "9 m por diámetro. Es lo que hace falta para redactar su TDR.",
+     "inputSchema": _obj({"requirement_id": _ID}, ("requirement_id",))},
+    {"name": "create_requirement", "lee": False,
+     "description": "Crea el siguiente requerimiento (numeración correlativa) "
+                    "de una categoría de list_requirements; el tipo (mat/eq/sc) "
+                    "sale de ella. Solo con el proyecto «En ejecución». Las "
+                    "líneas: insumos de los ACU del proyecto (resource_id, del "
+                    "mismo tipo; la mano de obra no va por requerimiento) o "
+                    "extras sin resource_id con description y unit. "
+                    "`from_balance: true` las precarga como la app: lo "
+                    "presupuestado de esa categoría menos lo ya pedido en otros "
+                    "requerimientos; `lines` se suman o corrigen esa carga. "
+                    "Las unidades por pieza (bolsa, galón, varilla…) se "
+                    "redondean hacia arriba.",
+     "inputSchema": _obj({
+         "project_id": _PID,
+         "category": dict(_TXT, minLength=1),
+         "date": {"type": "string", "maxLength": 10, "description": "aaaa-mm-dd"},
+         "from_balance": _BOOL,
+         "notes": {"type": "string", "maxLength": 4000},
+         "lines": {"type": "array", "minItems": 1, "maxItems": 500,
+                   "items": _obj({"resource_id": _ID,
+                                  "description": _TXT, "unit": _TXT,
+                                  "quantity": _POS},
+                                 ("quantity",))}},
+         ("project_id", "category"))},
+    {"name": "set_requirement_tdr", "lee": False, "destruye": True,
+     "description": "Guarda el cuerpo del documento del requerimiento (TDR o "
+                    "especificaciones técnicas), en texto plano. Si la primera "
+                    "línea es «ASUNTO: …», va al encabezado. Solo abierto y con "
+                    "el proyecto «En ejecución»; no pisa un TDR sin "
+                    "`replace: true`.",
+     "inputSchema": _obj({"requirement_id": _ID,
+                          "text": {"type": "string", "minLength": 1,
+                                   "maxLength": 60000},
+                          "replace": _BOOL}, ("requirement_id", "text"))},
     {"name": "create_valuation", "lee": False,
      "description": "Crea la siguiente valorización. Solo con el proyecto «En "
                     "ejecución». Fechas aaaa-mm-dd.",
@@ -399,19 +489,98 @@ HERRAMIENTAS: list[dict] = [
     {"name": "export_report", "lee": True,
      "description": "Genera un reporte en PDF, Excel o Word en la ruta absoluta "
                     "dada. No pisa un archivo existente sin "
-                    "`overwrite: true`.",
+                    "`overwrite: true`. `presupuesto_formula` (solo PDF) "
+                    "separa las partidas por fórmula polinómica. Con "
+                    "`sub_budget_id` sale solo ese sub-presupuesto "
+                    "(presupuesto, presupuesto_cerrado, acus, insumos, "
+                    "insumos_sub, metrados, especificaciones, resumen).",
      "inputSchema": _obj({
          "project_id": _PID,
          "report": {"type": "string", "enum": list(REPORTES)},
          "path": {"type": "string", "minLength": 1, "maxLength": 4096,
                   "description": "Ruta absoluta terminada en .pdf, .xlsx o .docx."},
-         "overwrite": _BOOL, "cover": _BOOL},
+         "overwrite": _BOOL, "cover": _BOOL,
+         "sub_budget_id": dict(_DESDE, description=
+             "0 = principal (project_info); sin él, todo el proyecto.")},
          ("project_id", "report", "path"))},
     {"name": "screenshot", "lee": True,
      "description": "Imagen de lo que se ve en la app (o de la pestaña de un "
                     "proyecto abierto). Las pantallas de configuración y de "
                     "claves no se capturan.",
      "inputSchema": _obj({"project_id": _PID})},
+    # ── Catálogo, sub-partidas, cuadrillas, metrados (3.2.6) ─────────────
+    {"name": "where_used", "lee": True,
+     "description": "¿Dónde se usa? Un insumo (`resource_id`): ACU de "
+                    "proyectos, CU de la biblioteca y documentos de obra. Un "
+                    "CU de la biblioteca (`library_id`): partidas que salieron "
+                    "de él. Una unidad (`unit`, escrita exactamente): insumos, "
+                    "CU, partidas y gastos generales. Antes de replace_resource.",
+     "inputSchema": _obj({"resource_id": _ID, "library_id": _ID,
+                          "unit": {"type": "string", "minLength": 1,
+                                   "maxLength": 20},
+                          "limit": _LIMITE})},
+    {"name": "replace_resource", "lee": False,
+     "description": "Cambia un insumo por otro del catálogo en los ACU de UN "
+                    "proyecto (o solo en `item_ids`), con cuadrilla y "
+                    "cantidad. Mismo tipo y unidades que se calculan igual. "
+                    "Si la partida ya tenía el nuevo, se juntan en una línea. "
+                    "El nuevo toma su precio en el proyecto o el del catálogo. "
+                    "No cambia el catálogo ni otros proyectos.",
+     "inputSchema": _obj({"project_id": _PID,
+                          "resource_id": dict(_ID, description="El que sale."),
+                          "new_resource_id": dict(_ID, description="El que entra "
+                                                  "(search_resources)."),
+                          "item_ids": dict({"type": "array", "minItems": 1, "maxItems": 2000, "items": _ID}, description=
+                              "Solo en estas partidas o sub-partidas.")},
+                         ("project_id", "resource_id", "new_resource_id"))},
+    {"name": "multiply_quantities", "lee": False,
+     "description": "Multiplica el metrado de partidas por un factor (un título "
+                    "trae todas las suyas). Con planilla se agrega una fila "
+                    "«Factor ×f» y las filas que había no se tocan. Se saltan "
+                    "las de acero y las medidas por un modelo BIM.",
+     "inputSchema": _obj({"project_id": _PID, "item_ids": {"type": "array", "minItems": 1, "maxItems": 2000, "items": _ID},
+                          "factor": {"type": "number", "minimum": 0,
+                                     "maximum": 1000000}},
+                         ("project_id", "item_ids", "factor"))},
+    {"name": "set_separator", "lee": False,
+     "description": "Línea debajo de filas del presupuesto (árbol y PDF): "
+                    "single, thick, double; none la quita. Solo dibujo: no "
+                    "cambia ítems ni montos.",
+     "inputSchema": _obj({"project_id": _PID, "item_ids": {"type": "array", "minItems": 1, "maxItems": 2000, "items": _ID},
+                          "style": {"type": "string", "enum":
+                                    ["single", "thick", "double", "none"]}},
+                         ("project_id", "item_ids", "style"))},
+    {"name": "list_subitems", "lee": True,
+     "description": "Sub-partidas del proyecto (análisis auxiliares que entran "
+                    "en otros ACU como un insumo): PU y qué partidas las usan.",
+     "inputSchema": _obj({"project_id": _PID, "only_unused": _BOOL},
+                         ("project_id",))},
+    {"name": "create_subitem", "lee": False,
+     "description": "Crea una sub-partida: vacía (`description`, `unit`, "
+                    "`performance`), copiando un CU de la biblioteca "
+                    "(`library_id`) o el ACU de una partida (`from_item_id`). "
+                    "Luego set_acu para su ACU y set_acu resources: "
+                    "[{subitem_id, quantity}] para usarla. Una sub-partida no "
+                    "contiene otra.",
+     "inputSchema": _obj({
+         "project_id": _PID, "description": dict(_TXT, minLength=1),
+         "unit": {"type": "string", "maxLength": 20},
+         "performance": _POS, "library_id": _ID, "from_item_id": _PART,
+         "library_prices": {"type": "string",
+                            "enum": ["library", "structure_only"]}},
+         ("project_id",))},
+    {"name": "purge_subitems", "lee": False, "destruye": True,
+     "description": "Borra sub-partidas que ningún ACU usa (sin `subitem_ids`, "
+                    "todas las sueltas). Una en uso nunca se borra: sale en "
+                    "`skipped`.",
+     "inputSchema": _obj({"project_id": _PID, "subitem_ids": {
+         "type": "array", "minItems": 1, "maxItems": 500, "items": _ID}},
+         ("project_id",))},
+    {"name": "get_crews", "lee": True,
+     "description": "Categorías de mano de obra con su factor de salario real "
+                    "(FSR) y cuadrillas del proyecto, con su costo por jornada "
+                    "y su resource_id para set_acu. Solo lectura.",
+     "inputSchema": _obj({"project_id": _PID}, ("project_id",))},
     # ── Puente BIM ───────────────────────────────────────────────────────
     {"name": "bim_models", "lee": True,
      "description": "Modelos BIM registrados en el proyecto.",
@@ -455,7 +624,9 @@ HERRAMIENTAS: list[dict] = [
 SIMULABLES = ("add_items", "set_metrado", "set_acu", "set_price", "set_schedule",
               "edit_items", "move_item", "copy_item", "delete_items", "edit_acu",
               "update_project", "set_footer", "set_specs", "set_memoria",
-              "set_overhead", "set_valuation_progress")
+              "set_overhead", "set_valuation_progress", "replace_resource",
+              "multiply_quantities", "set_separator", "create_subitem",
+              "purge_subitems", "create_requirement", "set_requirement_tdr")
 for _h in HERRAMIENTAS:
     if _h["name"] in SIMULABLES:
         _h["inputSchema"]["properties"]["dry_run"] = {

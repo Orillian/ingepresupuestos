@@ -83,6 +83,62 @@ def copiar_acu_biblioteca(conn, pid: int, partida_id: int, cu_id: int,
     return n
 
 
+def asignar_acu_biblioteca(conn, partida_ids, cu_id: int, *,
+                           reemplazar: bool = True,
+                           solo_estructura: bool = False) -> dict:
+    """Pone el ACU de la biblioteca `cu_id` en partidas que YA existen, sin
+    tocar su descripción, unidad ni metrado (Sergio, 30-11-2026: importó de
+    Excel o armó primero la estructura, y quiere «Carpeta de cemento en
+    sector cocina» con el ACU de «Carpeta de concreto»).
+
+    `reemplazar=True` borra los insumos que tenía y toma el rendimiento del
+    ACU de la biblioteca, porque sus cantidades corresponden a ese
+    rendimiento. `reemplazar=False` agrega los insumos a los que ya tenía y
+    conserva el rendimiento de la partida: la mano de obra y el equipo
+    copiados se recalculan desde su cuadrilla con ese rendimiento.
+
+    Los títulos se saltan. Una partida con ACU vinculado (issue #45) lo
+    lleva a todo su grupo — lo hace `_recalcular_pu` —, así que de cada
+    grupo se asigna una sola vez: con `reemplazar=False` la segunda vez
+    duplicaría los insumos. Devuelve {'asignadas': [ids], 'titulos': n}."""
+    from core.acu_vinculo import grupo_de
+    cu = conn.execute("SELECT rendimiento FROM biblioteca_cu WHERE id=?",
+                      (cu_id,)).fetchone()
+    if cu is None:
+        raise ValueError(f"no existe el ACU {cu_id} en la biblioteca")
+    asignadas, titulos = [], 0
+    grupos_hechos = set()
+    for partida_id in partida_ids:
+        p = conn.execute("SELECT proyecto_id, es_titulo, rendimiento "
+                         "FROM partidas WHERE id=?", (partida_id,)).fetchone()
+        if p is None:
+            continue
+        if p['es_titulo']:
+            titulos += 1
+            continue
+        grupo = grupo_de(conn, partida_id)
+        if grupo is not None:
+            if grupo in grupos_hechos:
+                asignadas.append(partida_id)
+                continue
+            grupos_hechos.add(grupo)
+        hay = conn.execute("SELECT COUNT(*) FROM acu_items WHERE partida_id=?",
+                           (partida_id,)).fetchone()[0]
+        if reemplazar:
+            conn.execute("DELETE FROM acu_items WHERE partida_id=?",
+                         (partida_id,))
+        copiar_acu_biblioteca(conn, p['proyecto_id'], partida_id, cu_id,
+                              solo_estructura)
+        if reemplazar or not hay:
+            conn.execute("UPDATE partidas SET rendimiento=? WHERE id=?",
+                         (cu['rendimiento'] or 1, partida_id))
+            _recalcular_pu(conn, partida_id)
+        else:
+            aplicar_rendimiento(conn, partida_id, p['rendimiento'] or 0)
+        asignadas.append(partida_id)
+    return {'asignadas': asignadas, 'titulos': titulos}
+
+
 # ── ACU ──────────────────────────────────────────────────────────────────────
 
 def cuadrilla_y_cantidad(tipo, unidad, *, cuad, cant, rend, jornada,
@@ -133,6 +189,31 @@ def insertar_insumo(conn, partida_id: int, recurso_id: int, *,
         "INSERT INTO acu_items (partida_id, recurso_id, cuadrilla, cantidad, precio)"
         " VALUES (?,?,?,?,?)",
         (partida_id, recurso_id, cuad, cant, precio)).lastrowid
+
+
+DESPERDICIO_MAX = 100.0
+
+
+def fijar_desperdicio(conn, acu_id: int, pct: float) -> int:
+    """Pone el % de desperdicio de una línea del ACU (issue #59) y recalcula
+    el PU. La UI y el MCP pasan por aquí: solo MAT y SC con cantidad propia
+    (`database.admite_desperdicio`), entre 0 y `DESPERDICIO_MAX`. Devuelve la
+    partida. ValueError con el motivo si no cabe."""
+    from core.database import admite_desperdicio
+    ln = conn.execute(
+        "SELECT ai.partida_id, ai.sub_partida_id, r.tipo, r.unidad"
+        " FROM acu_items ai JOIN recursos r ON r.id = ai.recurso_id"
+        " WHERE ai.id=?", (acu_id,)).fetchone()
+    if ln is None:
+        raise ValueError("no existe esa línea del ACU")
+    pct = float(pct or 0)
+    if not 0 <= pct <= DESPERDICIO_MAX:
+        raise ValueError(f"el desperdicio va de 0 a {DESPERDICIO_MAX:g} %")
+    if pct and not admite_desperdicio(ln['tipo'], ln['unidad'], ln['sub_partida_id']):
+        raise ValueError("solo los materiales y subcontratos llevan desperdicio")
+    conn.execute("UPDATE acu_items SET desperdicio=? WHERE id=?", (pct, acu_id))
+    _recalcular_pu(conn, ln['partida_id'])
+    return ln['partida_id']
 
 
 def aplicar_rendimiento(conn, partida_id: int, rend: float) -> None:
@@ -202,6 +283,86 @@ def fijar_metrado(conn, partida_id: int, metrado: float) -> None:
     conn.execute("DELETE FROM metrados_detalle WHERE partida_id=?", (partida_id,))
     conn.execute("UPDATE partidas SET metrado=? WHERE id=?",
                  (metrado, partida_id))
+
+
+# ── Separadores (PowerCost) ──────────────────────────────────────────────────
+
+SEPARADORES = ('simple', 'gruesa', 'doble')
+
+
+def fijar_separador(conn, ids, tipo: str) -> int:
+    """Línea debajo de las filas `ids` ('' la quita). Solo es dibujo: no
+    cambia ni el ítem ni los montos. Devuelve cuántas filas cambió."""
+    tipo = tipo if tipo in SEPARADORES else ''
+    n = 0
+    for i in dict.fromkeys(ids or ()):
+        n += conn.execute(
+            "UPDATE partidas SET separador=? WHERE id=? AND COALESCE(separador,'')<>?",
+            (tipo, i, tipo)).rowcount
+    return n
+
+
+def _con_filas(conn, tabla: str, ids: list) -> set:
+    marcas = ','.join('?' * len(ids))
+    return {r[0] for r in conn.execute(
+        f"SELECT DISTINCT partida_id FROM {tabla} WHERE partida_id IN ({marcas})",
+        ids)} if ids else set()
+
+
+def multiplicar_metrados(conn, ids, factor: float) -> dict:
+    """«Multiplicar por un factor» de PowerCost: metrado × `factor` en las
+    partidas `ids`. Se saltan los títulos y las sub-partidas (no tienen
+    metrado propio).
+
+    Casi todas las partidas traen planilla de metrados, y su metrado es la
+    suma de la planilla: multiplicar solo el número lo perdería el siguiente
+    guardado de la planilla. Por eso a esas se les AGREGA una fila de ajuste
+    «Factor ×f» = (f − 1) veces × el metrado anterior, y el metrado vuelve a
+    ser la suma; las filas existentes no se tocan (los vínculos BIM cuelgan
+    de su id). La planilla de ACERO tiene otra forma y esas partidas se
+    omiten. Sin planilla, el metrado se multiplica directamente.
+
+    Devuelve {'cambiadas': [...], 'por_planilla': [...], 'omitidas': [...]}
+    (ids). No hace commit."""
+    ids = [int(i) for i in dict.fromkeys(ids or ()) if i]
+    out = {'cambiadas': [], 'por_planilla': [], 'omitidas': []}
+    if not ids or factor is None or factor <= 0 or factor == 1:
+        return out
+    marcas = ','.join('?' * len(ids))
+    con_met = _con_filas(conn, 'metrados_detalle', ids)
+    con_acero = _con_filas(conn, 'acero_detalle', ids)
+    dec = get_decimales_metrado()
+    rotulo = f"Factor ×{factor:g}"
+    # sub-partidas: excluidas a propósito (no tienen metrado propio).
+    filas = conn.execute(
+        f"SELECT id, metrado FROM partidas WHERE id IN ({marcas})"
+        f" AND es_titulo=0 AND COALESCE(es_subanalisis, 0)=0", ids).fetchall()
+    for pid_, metrado in filas:
+        metrado = metrado or 0
+        if pid_ in con_acero:
+            out['omitidas'].append(pid_)
+            continue
+        if pid_ in con_met:
+            veces = _rn(factor - 1, 6)
+            parcial = _rn(veces * metrado, dec)
+            orden = conn.execute(
+                "SELECT COALESCE(MAX(orden), 0) + 1 FROM metrados_detalle"
+                " WHERE partida_id=?", (pid_,)).fetchone()[0]
+            conn.execute(
+                "INSERT INTO metrados_detalle (partida_id, orden, descripcion,"
+                " n_estructuras, largo, parcial) VALUES (?,?,?,?,?,?)",
+                (pid_, orden, rotulo, veces, metrado, parcial))
+            total = conn.execute(
+                "SELECT COALESCE(SUM(parcial), 0) FROM metrados_detalle"
+                " WHERE partida_id=?", (pid_,)).fetchone()[0]
+            conn.execute("UPDATE partidas SET metrado=? WHERE id=?",
+                         (_rn(total, dec), pid_))
+            out['por_planilla'].append(pid_)
+        else:
+            conn.execute("UPDATE partidas SET metrado=? WHERE id=?",
+                         (_rn(metrado * factor, dec), pid_))
+        out['cambiadas'].append(pid_)
+    return out
 
 
 # ── Cronograma ───────────────────────────────────────────────────────────────

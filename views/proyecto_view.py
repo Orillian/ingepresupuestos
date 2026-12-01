@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QProgressBar, QCheckBox, QInputDialog,
     QListWidget, QListWidgetItem, QApplication
 )
-from PySide6.QtCore import Qt, Signal, QSettings, QTimer, QSize, QRect, QEvent, QObject, QThread
+from PySide6.QtCore import Qt, Signal, QSettings, QTimer, QSize, QRect, QEvent, QObject, QThread, QItemSelectionModel
 from PySide6.QtGui import (
     QFont, QColor, QBrush, QKeySequence, QShortcut, QIcon, QKeyEvent,
     QFontMetrics, QPainter, QTextCharFormat, QTextListFormat,
@@ -40,7 +40,7 @@ from core.database import (
     get_acu_hojas, get_acu_items, igualar_codigos_hermanos, get_insumos_proyecto, get_insumos_para_partidas,
     _siguiente_codigo_inei,
     get_decimales_ppto, get_decimales_metrado, get_decimales_cant_acu,
-    parcial_wysiwyg,
+    parcial_wysiwyg, admite_desperdicio,
     precios_inconsistentes, unificar_precio_recurso, precio_recurso_en_proyecto,
     precios_desactualizados,
     partidas_pu_inconsistente, partida_usa_acero,
@@ -61,6 +61,14 @@ from utils import partidas_clipboard as _pclip
 # ── Paleta — aliases de tokens centralizados (utils/theme.py) ────────────────
 from utils.theme import C as _C, nivel_fg as _nivel_fg, nivel_bg as _nivel_bg, NIVEL_MAX as _NIVEL_MAX
 from utils.formatting import ITEM_TRAMOS_POR_LINEA, separadores as _separadores
+
+# Botones de alineación de Especificaciones y Memoria: (icono, tooltip, Qt).
+_ALINEACIONES_TEXTO = (
+    ('format-justify-left',   N_("Alinear izquierda"), Qt.AlignLeft),
+    ('format-justify-center', N_("Centrar"),           Qt.AlignHCenter),
+    ('format-justify-right',  N_("Alinear derecha"),   Qt.AlignRight),
+    ('format-justify-fill',   N_("Justificar"),        Qt.AlignJustify),
+)
 
 BLUE_500  = _C.brand            # naranja marca (legacy name)
 BLUE_700  = _C.brand_hover
@@ -127,6 +135,26 @@ def expandir_hasta_nivel(root, nivel):
     _rec(root, 1)
 
 
+def contraer_hasta_nivel(root, nivel):
+    """«Esquema ▸ Contraer hasta el nivel N» (como PowerCost): se ven TODAS
+    las filas —títulos y partidas— de profundidad ≤ N; los títulos de
+    profundidad N quedan cerrados. `None` lo abre entero.
+
+    No es el «≡» (`expandir_hasta_nivel`), que por el #6 muestra solo
+    títulos. Con aquel, «hasta el nivel 2» bajo «01 OBRAS PROVISIONALES»
+    dejaba ver solo el subtítulo 01.08 y escondía sus partidas 01.01…01.07
+    (prueba en Windows, 29 nov 2026)."""
+    def _rec(item, prof):
+        for i in range(item.childCount()):
+            hijo = item.child(i)
+            hijo.setHidden(False)
+            if hijo.childCount():
+                hijo.setExpanded(nivel is None or prof < nivel)
+                _rec(hijo, prof + 1)
+
+    _rec(root, 1)
+
+
 # Alto común de los pies: árbol del presupuesto, ACU, Insumos y Metrados.
 ALTO_PIE = 46
 ALTO_MANIJA_CHAT = 4
@@ -156,6 +184,22 @@ class _FilaNivelMenu(QLabel):
         super().mouseReleaseEvent(ev)
 
 
+def sacar_de_partida(it) -> bool:
+    """Si `it` cuelga de una PARTIDA (no de un título), lo pasa a hermano
+    justo debajo de ella, subiendo tantos niveles como haga falta. Solo los
+    títulos tienen hijos. Devuelve True si lo movió."""
+    movido = False
+    padre = it.parent()
+    while padre is not None and not padre.data(0, Qt.UserRole + 1):
+        abuelo = padre.parent()
+        contenedor = abuelo if abuelo is not None else it.treeWidget().invisibleRootItem()
+        padre.takeChild(padre.indexOfChild(it))
+        contenedor.insertChild(contenedor.indexOfChild(padre) + 1, it)
+        movido = True
+        padre = abuelo
+    return movido
+
+
 def profundidad_titulos(root) -> int:
     """Cuántos niveles de título anida el árbol (0 si no hay ninguno)."""
     max_prof = 0
@@ -170,6 +214,118 @@ def profundidad_titulos(root) -> int:
 
     _rec(root, 1)
     return max_prof
+
+
+def _clave_codigo(it):
+    return [int(t) if t.isdigit() else 0 for t in (it.text(0) or '').split('.')]
+
+
+def _parcial_nodo(it) -> float:
+    hijos = sum(_parcial_nodo(it.child(i)) for i in range(it.childCount()))
+    if it.data(0, Qt.UserRole + 1):
+        return hijos
+    return float(it.data(5, Qt.UserRole) or 0) + hijos
+
+
+def _texto_orden(it) -> str:
+    import unicodedata
+    t = unicodedata.normalize('NFKD', it.text(1) or '')
+    return ''.join(c for c in t if not unicodedata.combining(c)).casefold().strip()
+
+
+# Orden de la VISTA del árbol (PowerCost: «Ordenar por importancia /
+# alfabético / metrado»). Solo cambia dónde se pinta cada fila dentro de su
+# título: el `item` guardado no cambia, y por eso «Orden original» es
+# ordenar por el código. Mayor primero en parcial y metrado; los títulos no
+# tienen metrado y quedan al final de su grupo en su orden.
+ORDENES_VISTA = {
+    'parcial':    lambda it: -_parcial_nodo(it),
+    'alfabetico': _texto_orden,
+    'metrado':    lambda it: (-float(it.data(3, Qt.UserRole + 1) or 0)
+                              if not it.data(0, Qt.UserRole + 1) else 0.0),
+}
+
+
+def ordenar_arbol(tree, orden):
+    """Reordena los hijos de cada nodo del árbol según `orden` (clave de
+    `ORDENES_VISTA`, o None = por código, el orden guardado). Conserva lo
+    abierto, lo oculto, la selección y la fila actual."""
+    clave = ORDENES_VISTA.get(orden) if orden else None
+    from PySide6.QtWidgets import QTreeWidgetItemIterator
+    estado = []
+    it = QTreeWidgetItemIterator(tree)
+    while it.value():
+        w = it.value()
+        estado.append((w, w.isExpanded(), w.isHidden(), w.isSelected()))
+        it += 1
+    actual = tree.currentItem()
+    bloq = tree.blockSignals(True)
+    try:
+        def _rec(nodo):
+            hijos = nodo.takeChildren()
+            # Estable: a igual clave, el orden del código.
+            hijos.sort(key=_clave_codigo)
+            if clave is not None:
+                hijos.sort(key=clave)
+            nodo.addChildren(hijos)
+            for h in hijos:
+                _rec(h)
+        _rec(tree.invisibleRootItem())
+        for w, exp, oculto, sel in estado:
+            w.setExpanded(exp)
+            w.setHidden(oculto)
+            w.setSelected(sel)
+        if actual is not None:
+            tree.setCurrentItem(actual, 0, QItemSelectionModel.NoUpdate)
+    finally:
+        tree.blockSignals(bloq)
+
+
+def pintar_separador(painter, tipo, x0, x1, y_fondo):
+    """Línea simple, gruesa o doble apoyada en `y_fondo` (el borde de abajo
+    de la fila), de x0 a x1. Mismo color que el texto de las partidas."""
+    trazos = {'simple': ((0, 1),), 'gruesa': ((0, 3),),
+              'doble': ((0, 1), (3, 1))}.get(tipo)
+    if not trazos:
+        return
+    painter.save()
+    for desde, grueso in trazos:
+        painter.fillRect(QRect(x0, y_fondo - desde - grueso + 1, x1 - x0, grueso),
+                         QColor(SLATE_700))
+    painter.restore()
+
+
+def expandir_solo_rama(root, nodo):
+    """«Expandir solo el título seleccionado» de PowerCost: deja abierto
+    el título de `nodo` con todo lo que tiene dentro (si `nodo` es una
+    partida, su título padre) y los títulos por los que se llega a él;
+    todo lo demás queda cerrado. Solo la vista: ni datos ni numeración.
+    Devuelve el título que quedó abierto (None si no había ninguno)."""
+    def _es_titulo(it):
+        marca = it.data(0, Qt.UserRole + 1)
+        return bool(marca) if marca is not None else it.childCount() > 0
+
+    titulo = nodo
+    while titulo is not None and not _es_titulo(titulo):
+        titulo = titulo.parent()
+    camino = set()
+    p = titulo
+    while p is not None:
+        camino.add(id(p))
+        p = p.parent()
+
+    def _rec(item, dentro):
+        for i in range(item.childCount()):
+            hijo = item.child(i)
+            hijo.setHidden(False)
+            if not _es_titulo(hijo):
+                continue
+            adentro = dentro or hijo is titulo
+            hijo.setExpanded(adentro or id(hijo) in camino)
+            _rec(hijo, adentro)
+
+    _rec(root, False)
+    return titulo
 
 
 # ── Colores jerárquicos del presupuesto ──────────────────────────────────────
@@ -206,8 +362,9 @@ ACU_SECTION = {
 _NEUTRAL_BG = QColor('#F0F2F5')   # fondo neutro para celdas no editables
 
 def _cols_acu():
-    return [tr("Tipo"), tr("Descripción"), tr("Und."), tr("Cuadrilla"), tr("Cantidad"), tr("Precio"), tr("Parcial"), "INEI"]
-COLS_ACU  = ["Tipo", "Descripción", "Und.", "Cuadrilla", "Cantidad", "Precio", "Parcial", "INEI"]
+    return [tr("Tipo"), tr("Descripción"), tr("Und."), tr("Cuadrilla"), tr("Cantidad"), tr("Precio"), tr("Parcial"),
+            tr("Desp. %"), "INEI"]
+COLS_ACU  = ["Tipo", "Descripción", "Und.", "Cuadrilla", "Cantidad", "Precio", "Parcial", "Desp. %", "INEI"]
 
 
 
@@ -532,6 +689,14 @@ class _EditarRecursoDialog(QDialog):
         self._cmb_inei.setCurrentIndex(ix if ix >= 0 else 0)
         form.addRow(tr("Índice INEI:"), self._cmb_inei)
 
+        # Proveedor (issue #60)
+        self._inp_prov = QLineEdit(recurso.get('proveedor') or '')
+        self._inp_prov.setMinimumHeight(32)
+        self._inp_prov.setPlaceholderText(tr("Opcional: a quién se le compra"))
+        from views._catalogo_base import poner_completador_proveedores
+        poner_completador_proveedores(self._inp_prov)
+        form.addRow(tr("Proveedor:"), self._inp_prov)
+
         vl.addLayout(form)
 
         lbl_w = QLabel(tr("Estos cambios se aplican al catálogo global de insumos."))
@@ -567,6 +732,7 @@ class _EditarRecursoDialog(QDialog):
             'unidad':      self._inp_und.text().strip(),
             'tipo':        self._cmb_tipo.currentText(),
             'indice_inei': self._cmb_inei.currentData() or '',
+            'proveedor':   self._inp_prov.text().strip(),
         }
 
 
@@ -747,6 +913,8 @@ class _InputCellDelegate(QStyledItemDelegate):
                 return False
         tipo = self._tipo(index)
         col  = index.column()
+        if col == _COL_DESP_ACU:
+            return view._desp_editable_fila(row)
         if row in getattr(view, '_acu_subs', {}):
             return col == 4     # sub-partida: el precio sale de su análisis
         if getattr(view, '_acu_partida_global', False):
@@ -817,10 +985,11 @@ class _InputCellDelegate(QStyledItemDelegate):
         view     = self.parent()
         row      = index.row()
         col      = index.column()
-        COLS_ED  = [3, 4, 5]
+        COLS_ED  = [3, 4, _COL_DESP_ACU, 5]    # en el orden en que se ven
         delegate = self
 
         TIPOS_ED = {3: {'MO'}, 4: {'MAT', 'EQ', 'SC'},
+                    _COL_DESP_ACU: {'MAT', 'SC'},
                     5: {'MO', 'MAT', 'EQ', 'SC'}}
 
         def _tipo_fila(r: int) -> str:
@@ -918,6 +1087,8 @@ class _InputCellDelegate(QStyledItemDelegate):
         if editor.text() == editor.property('texto_inicial'):
             return      # pasar por la celda (Tab, flechas) no es editarla
         val = parse_num_opt(editor.text(), getattr(self.parent(), '_moneda', None))
+        if val is None and self._save_col == _COL_DESP_ACU and not editor.text().strip():
+            val = 0.0       # vaciar el desperdicio es quitarlo
         if val is None:
             return
         save_col = self._save_col
@@ -928,18 +1099,27 @@ class _InputCellDelegate(QStyledItemDelegate):
 def _cols_ppto():
     return [tr("Ítem"), tr("Descripción"), tr("Und."), tr("Cantidad"), tr("P.U."), tr("Parcial")]
 def _cols_ins():
-    return [tr("Tipo"), tr("Descripción"), tr("Und."), tr("Cantidad"), tr("Precio"), tr("Parcial"), "INEI"]
+    return [tr("Tipo"), tr("Descripción"), tr("Und."), tr("Cantidad"), tr("Precio"), tr("Parcial"), "INEI",
+            tr("Proveedor")]
 def _cols_met():
     return [tr("Descripción"), tr("N°Est."), tr("N°Elem."), tr("Área"), tr("Largo"), tr("Ancho"), tr("Alto"), tr("Parcial")]
 def _cols_acero():
     return ["#", tr("Descripción"), tr("Diámetro"), tr("N°Estr."), tr("N°Elem."), tr("N°Var."),
             tr("Longitud"), tr("Parc.(m)"), "kg/ml", tr("Parc.(kg)"), ""]
 COLS_PPTO = ["Ítem", "Descripción", "Unid.", "Metrado", "P.U.", "Parcial"]
-COLS_INS  = ["Tipo", "Descripción", "Und.", "Cantidad", "Precio U.", "Parcial", "INEI"]
+COLS_INS  = ["Tipo", "Descripción", "Und.", "Cantidad", "Precio U.", "Parcial", "INEI", "Proveedor"]
 # Columna del índice INEI del insumo, al final de ACU e Insumos (David Ramos,
 # ronda 7: «para ver qué recursos no tienen asignado el índice»). Solo en
 # pantalla: los reportes no la llevan, como pidió.
-_COL_INEI_ACU, _COL_INEI_INS = 7, 6
+_COL_INEI_ACU, _COL_INEI_INS = 8, 6
+# % de desperdicio del insumo (issue #59). Va al final en el modelo —así no
+# se corre ningún índice de columna— y se MUESTRA junto a Cantidad
+# (`moveSection` al crear la tabla). Solo MAT y SC: `admite_desperdicio`.
+_COL_DESP_ACU = 7
+# Proveedor del insumo (issue #60), detrás del INEI. Oculta mientras ningún
+# insumo del proyecto tenga proveedor: a quien no lo usa no le cambia nada.
+_COL_PROV_INS = 7
+_SIN_PROVEEDOR = "\x00sin"
 
 
 def _celda_inei(recurso: dict) -> QTableWidgetItem:
@@ -1054,6 +1234,21 @@ class _PresupuestoTree(QTreeWidget):
     """QTreeWidget con drag & drop interno y renumeración automática de ítems."""
 
     partidas_reordenadas = Signal()
+    # Tab / Shift+Tab cambian de nivel (perfil de atajos, issue #67): True =
+    # Shift+Tab (sube). Solo sin celda en edición: el editor del metrado
+    # recibe su Tab antes y sigue funcionando como siempre.
+    tab_nivel = Signal(bool)
+    tab_cambia_nivel = False
+
+    def event(self, ev):
+        if (self.tab_cambia_nivel and ev.type() == QEvent.KeyPress
+                and ev.key() in (Qt.Key_Tab, Qt.Key_Backtab)
+                and not (ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier))
+                and self.state() != QAbstractItemView.EditingState):
+            self.tab_nivel.emit(ev.key() == Qt.Key_Backtab
+                                or bool(ev.modifiers() & Qt.ShiftModifier))
+            return True
+        return super().event(ev)
 
     def sizeHint(self):
         # Devuelve un tamaño fijo para que el QSplitter no se mueva
@@ -1115,14 +1310,45 @@ class _PresupuestoTree(QTreeWidget):
                 full.setRight(self.viewport().width())
                 painter.fillRect(full, bg_color)
         super().drawRow(painter, option, index)
+        # Separador de PowerCost (`partidas.separador`): línea bajo la fila.
+        sep = item.data(0, Qt.UserRole + 2) if item else None
+        if sep:
+            pintar_separador(painter, sep, 0, self.viewport().width(),
+                             option.rect.bottom())
 
     def dropEvent(self, event):
-        """Acepta el drop y programa la renumeración."""
+        """Acepta el drop y programa la renumeración.
+
+        Una partida no tiene hijos: solo los títulos anidan. Las partidas
+        llegan sin `ItemIsDropEnabled` (`recargar_partidas`), así que Qt ya
+        no ofrece «sobre la fila» y decide por la mitad de la fila: encima o
+        debajo, como hermana. Antes soltar KIT sobre MOVILIZACIÓN la dejaba
+        en 01.03.01, el título 01 perdía sus 4 500 y no cuadraba con el total
+        de arriba (prueba en Windows, 29 nov 2026). Si aun así algo de lo
+        arrastrado termina dentro de una partida, se saca a hermana justo
+        debajo de ella (`sacar_de_partida`)."""
+        movidos = list(self.selectedItems())
         super().dropEvent(event)
+        for it in movidos:
+            try:
+                sacar_de_partida(it)
+            except RuntimeError:   # el ítem ya no existe
+                pass
         self._renumber_timer.start()
+
+    # Orden de la vista (`ordenar_arbol`): mientras no sea None, el orden
+    # en pantalla NO es el guardado y no se puede renumerar desde él.
+    orden_vista = None
 
     def _renumerar(self):
         """Recorre el árbol y asigna nuevos ítems secuenciales en la BD."""
+        if self.orden_vista is not None:
+            # Red de seguridad: las acciones que reordenan ya vuelven al
+            # orden original antes de mover; si alguna llega hasta aquí con
+            # la vista ordenada, no se guarda ese orden como numeración.
+            self.orden_vista = None
+            self.setDragEnabled(True)
+            ordenar_arbol(self, None)
         conn = get_db()
         offset = self._offset_raiz(conn)
         self._procesar_nivel(self.invisibleRootItem(), "", 1, conn, offset)
@@ -2141,24 +2367,65 @@ class ProyectoView(QWidget):
         QShortcut(QKeySequence("Ctrl+End"),  self, self._ir_a_ultima)
 
         # ── Atajos del árbol (solo con foco en el árbol o sus hijos) ─────────
-        # Limitados a WidgetWithChildrenShortcut para no chocar con Ctrl+C/V/X
-        # de celdas de tablas (ACU, Metrados, Acero, Insumos).
-        def _sc_tree(seq, slot):
-            sc = QShortcut(QKeySequence(seq), self.tree, slot)
-            sc.setContext(Qt.WidgetWithChildrenShortcut)
-            return sc
+        # Salen del perfil elegido en Configuración (IngePresupuestos /
+        # PowerCost / S10, issue #67); ver `_aplicar_perfil_atajos`.
+        self._atajos_arbol: list = []
+        self._perfil_atajos_aplicado = None
+        self.tree.tab_nivel.connect(
+            lambda atras: self._subir_nivel() if atras else self._bajar_nivel())
+        self._aplicar_perfil_atajos()
 
-        _sc_tree(QKeySequence.Copy,  self._copiar_partidas_seleccionadas)
-        _sc_tree(QKeySequence.Paste, self._pegar_partidas_clipboard)
-        _sc_tree(QKeySequence.Cut,   self._cortar_partidas_seleccionadas)
-        _sc_tree("Ins",        self._nueva_partida)         # Insertar partida
-        _sc_tree("Ctrl+Ins",   self._nuevo_titulo)          # Insertar título
-        _sc_tree("F2",         self._editar_partida_actual) # Renombrar/editar
-        _sc_tree("Ctrl+D",     self._duplicar_actual)       # Duplicar
-        _sc_tree("Alt+Up",     self._mover_arriba)
-        _sc_tree("Alt+Down",   self._mover_abajo)
-        _sc_tree("Alt+Right",  self._bajar_nivel)           # Indent
-        _sc_tree("Alt+Left",   self._subir_nivel)           # Outdent
+    def _aplicar_perfil_atajos(self):
+        """(Re)crea los atajos del árbol según el perfil activo. Limitados a
+        WidgetWithChildrenShortcut para no chocar con Ctrl+C/V/X de las
+        tablas (ACU, Metrados, Acero, Insumos)."""
+        from core import atajos as _at
+        perfil = _at.perfil_activo()
+        if perfil == self._perfil_atajos_aplicado:
+            return
+        for sc in self._atajos_arbol:
+            sc.setEnabled(False)
+            sc.setParent(None)
+            sc.deleteLater()
+        self._atajos_arbol = []
+        t = _at.teclas(perfil)
+        usadas = _at.teclas_usadas(perfil)
+
+        def _sc_tree(seqs, slot):
+            if not seqs:
+                return
+            sc = QShortcut(self.tree)
+            sc.setKeys([QKeySequence(s) if isinstance(s, str) else s for s in seqs])
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(slot)
+            self._atajos_arbol.append(sc)
+
+        # Copiar / Pegar / Cortar con las teclas del sistema MENOS las que
+        # el perfil usa: Ctrl+Ins es también Copiar y Shift+Ins Pegar, y con
+        # las dos registradas Qt no dispara ninguna (atajo ambiguo).
+        def _estandar(std):
+            return [k for k in QKeySequence.keyBindings(std)
+                    if k.toString(QKeySequence.PortableText) not in usadas]
+
+        _sc_tree(_estandar(QKeySequence.Copy),  self._copiar_partidas_seleccionadas)
+        _sc_tree(_estandar(QKeySequence.Paste), self._pegar_partidas_clipboard)
+        _sc_tree(_estandar(QKeySequence.Cut),   self._cortar_partidas_seleccionadas)
+        _sc_tree(t['partida'],      self._nueva_partida)
+        _sc_tree(t['titulo'],       self._nuevo_titulo_mismo_nivel)
+        _sc_tree(t['subtitulo'],    self._nuevo_titulo)
+        _sc_tree(t['editar'],       self._editar_partida_actual)
+        _sc_tree(t['duplicar'],     self._duplicar_actual)
+        _sc_tree(t['mover_arriba'], self._mover_arriba)
+        _sc_tree(t['mover_abajo'],  self._mover_abajo)
+        _sc_tree(t['mover_tope'],   self._mover_al_tope)
+        _sc_tree(t['mover_fondo'],  self._mover_al_fondo)
+        _sc_tree(t['bajar_nivel'],  self._bajar_nivel)
+        _sc_tree(t['subir_nivel'],  self._subir_nivel)
+        _sc_tree(t['buscar'],       self._focus_buscar)
+        for _tecla, _codigo in t['reportes'].items():
+            _sc_tree([_tecla], lambda c=_codigo: self._abrir_reporte(c))
+        self.tree.tab_cambia_nivel = bool(t['tab_nivel'])
+        self._perfil_atajos_aplicado = perfil
 
     # ── Topbar ────────────────────────────────────────────────────────────────
 
@@ -2212,8 +2479,12 @@ class ProyectoView(QWidget):
         hl.addSpacing(10)
         self._refrescar_pill_estado()
 
-        lbl_tt = QLabel(tr("TOTAL"))
+        # Rotulado (issue #75): es el total CON el pie de todo el proyecto
+        # (todos los sub-presupuestos). El costo directo del sub a la vista
+        # ya está en la barra de sub-presupuestos; el desglose, en el tooltip.
+        lbl_tt = QLabel(tr("TOTAL CON PIE"))
         lbl_tt.setStyleSheet(f"color:{SLATE_100}; font-size:10px; letter-spacing:0.5px; border:none;")
+        self._lbl_total_k = lbl_tt
         hl.addWidget(lbl_tt)
 
         self.lbl_total = QLabel("—")
@@ -2374,31 +2645,36 @@ class ProyectoView(QWidget):
 
         hl.addSpacing(4)
 
-        # Recalcular
-        btn_recalc = QPushButton("⟳")
-        btn_recalc.setFixedSize(26, 26)
-        btn_recalc.setToolTip(_tr_b("Recalcular"))
-        btn_recalc.setStyleSheet(
-            f"QPushButton {{ background:rgba(255,255,255,0.12); color:white; border:none;"
-            f" border-radius:4px; font-size:13px; font-weight:700; min-height:0; padding:0; }}"
-            f"QPushButton:hover {{ background:rgba(255,255,255,0.25); }}"
-        )
+        # Recalcular · Niveles · Ir a la selección: cuadrados de ICONO, no de
+        # texto. Eran «⟳», «≡» y «◎», glifos que Inter (la fuente de la app)
+        # no trae, así que cada sistema los pintaba con la fuente que le
+        # tocara: a un usuario el símbolo de uno no se le veía (issue #47).
+        # Los SVG van empaquetados y en un solo tono: se ven igual en todos.
+        def _ibtn(nombre_icono, tooltip):
+            b = QPushButton()
+            b.setFixedSize(26, 26)
+            b.setIcon(icon_colored(nombre_icono, "white"))
+            b.setIconSize(QSize(16, 16))
+            b.setToolTip(tooltip)
+            b.setStyleSheet(
+                f"QPushButton {{ background:rgba(255,255,255,0.12); border:none;"
+                f" border-radius:4px; min-height:0; padding:0; }}"
+                f"QPushButton:hover {{ background:rgba(255,255,255,0.25); }}"
+                f"QPushButton::menu-indicator {{ width:0; }}"
+            )
+            return b
+
+        btn_recalc = _ibtn("recalcular", _tr_b("Recalcular"))
         btn_recalc.clicked.connect(self.recalcular)
         hl.addWidget(btn_recalc)
+        self._btn_recalcular = btn_recalc
 
         # Niveles: abre el árbol hasta el nivel elegido (Todos · Nivel 1 · 2 …).
         # El menú se arma al abrirse, porque cuántos niveles hay depende del
         # sub-presupuesto que esté a la vista.
         self._nivel_visible = None
-        self._btn_niveles = QPushButton("≡")
-        self._btn_niveles.setFixedSize(26, 26)
-        self._btn_niveles.setToolTip(_tr_b("Mostrar hasta el nivel…"))
-        self._btn_niveles.setStyleSheet(
-            f"QPushButton {{ background:rgba(255,255,255,0.12); color:white; border:none;"
-            f" border-radius:4px; font-size:14px; font-weight:700; min-height:0; padding:0; }}"
-            f"QPushButton:hover {{ background:rgba(255,255,255,0.25); }}"
-            f"QPushButton::menu-indicator {{ width:0; }}"
-        )
+        self._rama_visible = None      # «Expandir solo el título seleccionado»
+        self._btn_niveles = _ibtn("niveles", _tr_b("Mostrar hasta el nivel…"))
         self._menu_niveles = QMenu(self._btn_niveles)
         self._menu_niveles.aboutToShow.connect(self._armar_menu_niveles)
         self._btn_niveles.setMenu(self._menu_niveles)
@@ -2406,16 +2682,10 @@ class ProyectoView(QWidget):
 
         # Ir a la selección (issue #15): tras desplazarse por un presupuesto
         # largo, vuelve a la partida o título seleccionado.
-        btn_ir_sel = QPushButton("◎")
-        btn_ir_sel.setFixedSize(26, 26)
-        btn_ir_sel.setToolTip(_tr_b("Ir a la selección"))
-        btn_ir_sel.setStyleSheet(
-            f"QPushButton {{ background:rgba(255,255,255,0.12); color:white; border:none;"
-            f" border-radius:4px; font-size:13px; font-weight:700; min-height:0; padding:0; }}"
-            f"QPushButton:hover {{ background:rgba(255,255,255,0.25); }}"
-        )
+        btn_ir_sel = _ibtn("ir-seleccion", _tr_b("Ir a la selección"))
         btn_ir_sel.clicked.connect(self._ir_a_seleccion)
         hl.addWidget(btn_ir_sel)
+        self._btn_ir_seleccion = btn_ir_sel
 
         self._btn_layout = QPushButton("↕")
         self._btn_layout.setFixedSize(26, 26)
@@ -2444,6 +2714,20 @@ class ProyectoView(QWidget):
         )
         self._lbl_sub_activo.setWordWrap(False)
         vl.addWidget(self._lbl_sub_activo)
+
+        # Aviso de «vista ordenada» (Ordenar vista, como PowerCost): el orden
+        # en pantalla no es el guardado; un clic vuelve al original.
+        self._btn_orden_vista = QPushButton("")
+        self._btn_orden_vista.setVisible(False)
+        self._btn_orden_vista.setCursor(Qt.PointingHandCursor)
+        self._btn_orden_vista.setStyleSheet(
+            f"QPushButton {{ background:#FFF4E5; color:{SLATE_700}; text-align:left;"
+            f" border:none; border-bottom:1px solid {SILVER_300};"
+            f" font-size:11px; padding:4px 10px; min-height:0; }}"
+            f"QPushButton:hover {{ background:#FFE8CC; }}"
+        )
+        self._btn_orden_vista.clicked.connect(lambda: self.ordenar_vista(None))
+        vl.addWidget(self._btn_orden_vista)
 
         # Árbol de partidas con drag & drop
         self.tree = _PresupuestoTree()
@@ -2815,6 +3099,19 @@ class ProyectoView(QWidget):
         )
         hl.addWidget(self.lbl_acu_titulo, stretch=1)
 
+        # ACU vinculado (issue #45): visible solo si la partida comparte su
+        # ACU con otras. Su menú lleva a ellas o la desvincula.
+        self._btn_acu_vinculo = QPushButton("")
+        self._btn_acu_vinculo.setFixedHeight(22)
+        self._btn_acu_vinculo.setCursor(QCursor(Qt.PointingHandCursor))
+        self._btn_acu_vinculo.setStyleSheet(
+            f"QPushButton {{ color:{BLUE_700}; background:{_C.brand_soft};"
+            f" border:1px solid {BLUE_500}; border-radius:10px; padding:0 8px;"
+            f" font-size:10px; font-weight:600; min-height:20px; max-height:20px; }}")
+        self._btn_acu_vinculo.clicked.connect(self._menu_acu_vinculo)
+        self._btn_acu_vinculo.hide()
+        hl.addWidget(self._btn_acu_vinculo, 0, Qt.AlignVCenter)
+
         btn_add = QPushButton(tr("+ Recurso"))
         # Mismo alto que el disquete, fijado EN el QSS: un `min-height` del
         # estilo pisa a setFixedHeight, y el botón acababa con el alto de su
@@ -2831,8 +3128,22 @@ class ProyectoView(QWidget):
         btn_add.clicked.connect(self._agregar_recurso)
         hl.addWidget(btn_add, 0, Qt.AlignVCenter)
 
+        # Sergio (30-11-2026): poner el ACU de la biblioteca en la partida que
+        # ya existe, sin cambiarle el nombre. Mismo estilo que «+ Recurso».
+        btn_asig = QPushButton(tr("De la biblioteca…"))
+        btn_asig.setToolTip(tr(
+            "Asignar a esta partida un ACU de tu biblioteca. La partida conserva"
+            " su nombre, unidad y metrado. Con varias partidas seleccionadas en"
+            " el árbol, usa el clic derecho."))
+        btn_asig.setFixedHeight(26)
+        btn_asig.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_asig.setStyleSheet(btn_add.styleSheet())
+        btn_asig.clicked.connect(self._asignar_acu_biblioteca_actual)
+        self._btn_asignar_acu = btn_asig
+        hl.addWidget(btn_asig, 0, Qt.AlignVCenter)
+
         # Guardar en Biblioteca: botón cuadrado de icono, como los de la barra
-        # del árbol (⟳ ≡ ◎ ↕) pero en su versión para fondo claro. El ACU se
+        # del árbol (Recalcular, Niveles…) pero en su versión para fondo claro. El ACU se
         # guarda solo, celda a celda: el tooltip dice a qué guarda este
         # botón, porque David Ramos (16 sep 2026) lo tomó por el «Guardar»
         # del ACU.
@@ -2887,6 +3198,11 @@ class ProyectoView(QWidget):
         self.tbl_acu.setColumnWidth(5, 80)
         self.tbl_acu.setColumnWidth(6, 85)
         self.tbl_acu.setColumnWidth(_COL_INEI_ACU, 48)
+        self.tbl_acu.setColumnWidth(_COL_DESP_ACU, 52)
+        self.tbl_acu.horizontalHeader().moveSection(_COL_DESP_ACU, 5)
+        self.tbl_acu.horizontalHeaderItem(_COL_DESP_ACU).setToolTip(tr(
+            "Desperdicio del material, en %. La cantidad que se compra y se "
+            "cobra es la cantidad × (1 + %/100)."))
         self.tbl_acu.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_acu.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tbl_acu.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -2925,6 +3241,8 @@ class ProyectoView(QWidget):
         self.tbl_acu.setItemDelegateForColumn(3, _InputCellDelegate(self, 3))
         self.tbl_acu.setItemDelegateForColumn(4, _InputCellDelegate(self, 4))
         self.tbl_acu.setItemDelegateForColumn(5, _InputCellDelegate(self, 5))
+        self.tbl_acu.setItemDelegateForColumn(
+            _COL_DESP_ACU, _InputCellDelegate(self, _COL_DESP_ACU))
         self.tbl_acu.cellClicked.connect(self._on_acu_cell_clicked)
         self.tbl_acu.doubleClicked.connect(self._editar_celda_acu)
         self.tbl_acu.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -3056,6 +3374,16 @@ class ProyectoView(QWidget):
         self.btn_ins_pu_acu.clicked.connect(self._verificar_pu_acu)
         hl.addWidget(self.btn_ins_pu_acu)
 
+        # Filtro por proveedor (issue #60): oculto mientras ningún insumo del
+        # proyecto tenga proveedor.
+        self.cmb_prov_ins = QComboBox()
+        self.cmb_prov_ins.setFixedHeight(24)
+        self.cmb_prov_ins.addItem(tr("Todos los proveedores"), "")
+        self.cmb_prov_ins.setVisible(False)
+        self.cmb_prov_ins.currentIndexChanged.connect(
+            lambda _: self.cargar_insumos(self._ins_estado))
+        hl.addWidget(self.cmb_prov_ins)
+
         self.inp_buscar_ins = QLineEdit()
         self.inp_buscar_ins.setPlaceholderText(tr("Buscar") + "…")
         self.inp_buscar_ins.setFixedSize(160, 24)
@@ -3080,6 +3408,8 @@ class ProyectoView(QWidget):
         self.tbl_ins.setColumnWidth(4, 76)              # Precio U.
         self.tbl_ins.setColumnWidth(5, 84)              # Parcial
         self.tbl_ins.setColumnWidth(_COL_INEI_INS, 48)  # Índice INEI
+        self.tbl_ins.setColumnWidth(_COL_PROV_INS, 130)  # Proveedor
+        self.tbl_ins.setColumnHidden(_COL_PROV_INS, True)
         self.tbl_ins.setItemDelegateForColumn(0, _AcuBadgeDelegate(self))
         self.tbl_ins.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_ins.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -3102,6 +3432,18 @@ class ProyectoView(QWidget):
         self.tbl_ins.customContextMenuRequested.connect(self._ins_menu_contextual)
         self.tbl_ins.verticalHeader().setVisible(False)
         self.tbl_ins.setShowGrid(True)
+        # Filtro por grupo con Ctrl+número, como la lista de insumos de
+        # PowerCost («Presione Ctrl+(num) para filtrar por grupo», «Ctrl+4
+        # para limpiar filtro de grupo»). Sus tres grupos son MO, MAT y EQ;
+        # aquí hay un cuarto tipo (SC), que va en Ctrl+5 para no mover el
+        # Ctrl+4 = todos de PowerCost. Valen con el foco en esta pestaña.
+        self._ins_tipo_filtro = None
+        self._atajos_ins = []
+        for tecla, tipo in self._TECLAS_FILTRO_INS:
+            sc = QShortcut(QKeySequence(tecla), w)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(lambda t=tipo: self.filtrar_insumos_tipo(t))
+            self._atajos_ins.append(sc)
         self.tbl_ins.setStyleSheet(f"""
             QTableWidget {{ border:none; font-size:11px; gridline-color:#E8EAED; }}
             QTableWidget::item {{ padding:2px 4px; }}
@@ -3194,8 +3536,8 @@ class ProyectoView(QWidget):
         _TOGGLE_OFF = (f"background:{SILVER_100}; color:{SLATE_500};"
                        f" border:1px solid {SILVER_300}; border-radius:4px;"
                        f" padding:0 10px; font-size:10px; {_QSS_ALTO_CAB_BORDE}")
-        self.btn_modo_met   = QPushButton(tr("⊞ Metrados"))
-        self.btn_modo_acero = QPushButton(tr("⊞ Acero"))
+        self.btn_modo_met   = QPushButton(tr("Metrados"))
+        self.btn_modo_acero = QPushButton(tr("Acero"))
         self.btn_modo_met.setFixedHeight(24)
         self.btn_modo_acero.setFixedHeight(24)
         self.btn_modo_met.setStyleSheet(_TOGGLE_ON)
@@ -3499,15 +3841,13 @@ class ProyectoView(QWidget):
         ht.addWidget(self.btn_underline)
         ht.addWidget(_sep())
 
-        # Alineación
-        for icono, tooltip, alin in [
-            ("≡←", tr("Alinear izquierda"),  Qt.AlignLeft),
-            ("≡≡", tr("Centrar"),            Qt.AlignHCenter),
-            ("≡→", tr("Alinear derecha"),    Qt.AlignRight),
-            ("≡≡", tr("Justificar"),         Qt.AlignJustify),
-        ]:
+        # Alineación — iconos de elementary: los glifos «≡←», «≡→» y «≣»
+        # no están en Inter y cada sistema los dibujaba a su manera (3.2.8).
+        for icono, tooltip, alin in _ALINEACIONES_TEXTO:
             alin_val = alin
-            b = _fmt_btn(icono, tooltip, lambda _ch, a=alin_val: self._spec_align(a))
+            b = _fmt_btn("", tr(tooltip), lambda _ch, a=alin_val: self._spec_align(a))
+            b.setIcon(icon_colored(icono, SLATE_700))
+            b.setIconSize(QSize(16, 16))
             ht.addWidget(b)
         ht.addWidget(_sep())
 
@@ -3586,6 +3926,12 @@ class ProyectoView(QWidget):
         hdr_hl.addWidget(self._pie_tabs_host)
 
         hdr_hl.addStretch(1)
+        # Issue #40: ajustar el total desde el pie (abre en el modo utilidad).
+        btn_ajuste = QPushButton(tr("Ajustar a un importe…"))
+        btn_ajuste.setCursor(Qt.PointingHandCursor)
+        btn_ajuste.setStyleSheet(btn_back.styleSheet())
+        btn_ajuste.clicked.connect(lambda: self._ajustar_importe('utilidad'))
+        hdr_hl.addWidget(btn_ajuste)
         # El total ya se muestra en la barra de pestañas de proyecto (arriba).
         vl.addWidget(hdr)
 
@@ -4019,6 +4365,10 @@ class ProyectoView(QWidget):
             cols = [tr("Descripción"), tr("Unidad"), tr("% Participación"), tr("Cantidad"),
                     tr("Precio"), tr("Total"), ""]
             tbl = QTableWidget(0, len(cols))
+            # «+ Ítem» / «+ Grupo» / Pegar insertan debajo de su selección (#68)
+            if not hasattr(self, '_gg_tablas'):
+                self._gg_tablas = {}
+            self._gg_tablas[cod] = tbl
             tbl.setHorizontalHeaderLabels(cols)
             th = tbl.horizontalHeader()
             th.setSectionResizeMode(0, QHeaderView.Stretch)
@@ -4051,11 +4401,11 @@ class ProyectoView(QWidget):
             RDONLY = {5}                # Total (calculado)
 
             def _del_btn_for(rid):
-                b = QPushButton("✕")
+                b = QPushButton("×")
                 b.setFixedSize(18, 18)
                 b.setStyleSheet(
                     f"QPushButton {{ color:{SLATE_100}; border:none; background:none;"
-                    f" font-size:12px; padding:0; }}"
+                    f" font-size:16px; padding:0; }}"
                     f"QPushButton:hover {{ color:{RED_500}; }}"
                 )
                 b.clicked.connect(lambda _, r=rid: self._gg_del_item(r))
@@ -4154,10 +4504,7 @@ class ProyectoView(QWidget):
             def _paste_sel():
                 if not _GG_CLIPBOARD: return
                 conn = get_db()
-                base_o = (conn.execute(
-                    "SELECT COALESCE(MAX(orden),0) FROM gastos_generales WHERE proyecto_id=?",
-                    (self.pid,)
-                ).fetchone()[0] or 0) + 1
+                base_o = self._gg_orden_insercion(conn, cod, len(_GG_CLIPBOARD))
                 for i, it in enumerate(_GG_CLIPBOARD):
                     cant = it.get('cantidad')
                     if cant is None:
@@ -4221,7 +4568,8 @@ class ProyectoView(QWidget):
             for _key, _fn in [(Qt.Key_Delete, _del_sel), (Qt.Key_Backspace, _del_sel),
                                (Qt.Key_C|Qt.ControlModifier, _copy_sel),
                                (Qt.Key_V|Qt.ControlModifier, _paste_sel),
-                               (Qt.Key_D|Qt.ControlModifier, _dup_sel)]:
+                               (Qt.Key_D|Qt.ControlModifier, _dup_sel),
+                               (Qt.Key_Insert, lambda c=cod: self._gg_agregar_item(c))]:
                 _sc = QShortcut(QKeySequence(_key), tbl)
                 _sc.setContext(Qt.WidgetWithChildrenShortcut)
                 _sc.activated.connect(_fn)
@@ -4233,7 +4581,7 @@ class ProyectoView(QWidget):
                 n = len(rows_s)
                 menu = QMenu(base)
                 # Agregar
-                menu.addAction("+ " + tr("Ítem")).triggered.connect(
+                menu.addAction("+ " + tr("Ítem") + "\tIns").triggered.connect(
                     lambda: self._gg_agregar_item(cod))
                 menu.addAction("+ " + tr("Grupo")).triggered.connect(
                     lambda: self._gg_agregar_grupo(cod))
@@ -4353,10 +4701,7 @@ class ProyectoView(QWidget):
         if not ok or not nombre.strip():
             return
         conn  = get_db()
-        orden = (conn.execute(
-            "SELECT COALESCE(MAX(orden),0) FROM gastos_generales WHERE proyecto_id=?",
-            (self.pid,)
-        ).fetchone()[0] or 0) + 1
+        orden = self._gg_orden_insercion(conn, cod)
         conn.execute(
             "INSERT INTO gastos_generales (proyecto_id, rubro, tipo, descripcion, orden)"
             " VALUES (?,?,?,?,?)",
@@ -4366,12 +4711,42 @@ class ProyectoView(QWidget):
         conn.close()
         self._render_pie()
 
+    def _gg_fila_elegida(self, cod: str):
+        """id de la última fila seleccionada en la tabla del rubro, o None."""
+        tbl = getattr(self, '_gg_tablas', {}).get(cod)
+        try:
+            filas = sorted({i.row() for i in tbl.selectedIndexes()}) if tbl else []
+            if not filas and tbl is not None and tbl.currentRow() >= 0:
+                filas = [tbl.currentRow()]
+            for r in reversed(filas):
+                it = tbl.item(r, 0)
+                if it is not None and it.data(Qt.UserRole):
+                    return it.data(Qt.UserRole)
+        except RuntimeError:        # la tabla ya se reconstruyó
+            pass
+        return None
+
+    def _gg_orden_insercion(self, conn, cod: str, n: int = 1) -> int:
+        """`orden` para `n` filas nuevas del rubro: justo DEBAJO de la fila
+        elegida, corriendo las de abajo (issue #68); sin selección, al final
+        como siempre. Reescribe el orden del rubro, 0..k, con el hueco."""
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM gastos_generales WHERE proyecto_id=? AND rubro=?"
+            " AND tipo!='manual' ORDER BY orden, id", (self.pid, cod))]
+        elegida = self._gg_fila_elegida(cod)
+        if elegida not in ids:
+            return (conn.execute(
+                "SELECT COALESCE(MAX(orden),0) FROM gastos_generales WHERE proyecto_id=?",
+                (self.pid,)).fetchone()[0] or 0) + 1
+        pos = ids.index(elegida) + 1
+        for i, iid in enumerate(ids):
+            conn.execute("UPDATE gastos_generales SET orden=? WHERE id=?",
+                         (i if i < pos else i + n, iid))
+        return pos
+
     def _gg_agregar_item(self, cod: str):
         conn  = get_db()
-        orden = (conn.execute(
-            "SELECT COALESCE(MAX(orden),0) FROM gastos_generales WHERE proyecto_id=?",
-            (self.pid,)
-        ).fetchone()[0] or 0) + 1
+        orden = self._gg_orden_insercion(conn, cod)
         conn.execute(
             "INSERT INTO gastos_generales"
             " (proyecto_id, rubro, tipo, descripcion, unidad, cantidad,"
@@ -4850,15 +5225,15 @@ class ProyectoView(QWidget):
                     row_hl.addWidget(sp)
 
                 # Botón eliminar. El índice va ATADO en la lambda: con
-                # `lambda: _del_row()` todas las ✕ resolvían el `_del_row`
+                # `lambda: _del_row()` todas las × resolvían el `_del_row`
                 # de la última vuelta del bucle y borraban siempre la última
                 # línea (David Ramos, 16 sep 2026).
-                btn_x = QPushButton("✕")
+                btn_x = QPushButton("×")
                 btn_x.setFixedSize(20, 20)
                 btn_x.setCursor(Qt.PointingHandCursor)
                 btn_x.setStyleSheet(
                     f"QPushButton {{ color:{SLATE_300}; border:none; background:transparent;"
-                    f" font-size:15px; font-weight:400;"
+                    f" font-size:19px; font-weight:400;"
                     f" padding:0px; min-height:0px; min-width:0px; }}"
                     f"QPushButton:hover {{ color:{RED_500}; background:transparent; border:none;"
                     f" padding:0px; min-height:0px; min-width:0px; }}"
@@ -5098,11 +5473,11 @@ class ProyectoView(QWidget):
         htb.addWidget(self.btn_mem_italic)
         htb.addWidget(self.btn_mem_underline)
         htb.addWidget(_msep())
-        for icono, tip, alin in [("≡←", tr("Alinear izquierda"), Qt.AlignLeft),
-                                 ("≡≡", tr("Centrar"), Qt.AlignHCenter),
-                                 ("≡→", tr("Alinear derecha"), Qt.AlignRight),
-                                 ("≣", tr("Justificar"), Qt.AlignJustify)]:
-            htb.addWidget(_mfmt(icono, tip, lambda _c, a=alin: self._mem_align(a)))
+        for icono, tip, alin in _ALINEACIONES_TEXTO:
+            b = _mfmt("", tr(tip), lambda _c, a=alin: self._mem_align(a))
+            b.setIcon(icon_colored(icono, SLATE_700))
+            b.setIconSize(QSize(16, 16))
+            htb.addWidget(b)
         htb.addWidget(_msep())
         htb.addWidget(_mfmt(tr("•  Lista"), tr("Viñetas"), self._mem_bullet_list))
         htb.addWidget(_mfmt(tr("1. Lista"), tr("Lista numerada"), self._mem_numbered_list))
@@ -5468,6 +5843,8 @@ class ProyectoView(QWidget):
             tw.setText(1, row['descripcion'] or "")
             tw.setData(0, Qt.UserRole, row['id'])
             tw.setData(0, Qt.UserRole + 1, es_tt)
+            if 'separador' in row.keys() and row['separador']:
+                tw.setData(0, Qt.UserRole + 2, row['separador'])
 
             if es_tt:
                 # Color de texto por nivel (rojo, arándano, morado, rosa) +
@@ -5522,6 +5899,7 @@ class ProyectoView(QWidget):
                 dec = get_decimales_ppto()
                 tw.setText(3, fmt_doc(met, get_decimales_metrado(), moneda=self._moneda))
                 tw.setData(3, Qt.UserRole, tiene_planilla)   # ✓ en Metrado = planilla
+                tw.setData(3, Qt.UserRole + 1, float(met))   # «Ordenar por metrado»
                 tw.setText(4, fmt_doc(pu, dec, moneda=self._moneda))
                 self._marcar_precio(tw, pu, row['id'] in con_acu)
                 parcial = parcial_wysiwyg(met, pu, dec)
@@ -5536,16 +5914,25 @@ class ProyectoView(QWidget):
                     tw.setFlags(tw.flags() | Qt.ItemIsEditable)
                 else:
                     tw.setFlags(tw.flags() & ~Qt.ItemIsEditable)
+                # Una partida no recibe hijos al soltar (ver `dropEvent`).
+                tw.setFlags(tw.flags() & ~Qt.ItemIsDropEnabled)
 
             self.tree.expandItem(tw)
             self._id_to_item[row['id']] = tw
 
         self.tree.blockSignals(False)
         self._calcular_totales_titulos(self.tree.invisibleRootItem())
+        if self.tree.orden_vista is not None:
+            ordenar_arbol(self.tree, self.tree.orden_vista)
         # El nivel elegido en «≡» sobrevive a la recarga: si no, cada edición
         # (o el botón recalcular) volvía a abrir el árbol entero.
         if getattr(self, '_nivel_visible', None) is not None:
-            expandir_hasta_nivel(self.tree.invisibleRootItem(), self._nivel_visible)
+            (contraer_hasta_nivel if getattr(self, '_nivel_esquema', False)
+             else expandir_hasta_nivel)(self.tree.invisibleRootItem(),
+                                        self._nivel_visible)
+        elif getattr(self, '_rama_visible', None) in self._id_to_item:
+            expandir_solo_rama(self.tree.invisibleRootItem(),
+                               self._id_to_item[self._rama_visible])
         self.tree.resizeColumnToContents(0)   # ajustar col Ítem al contenido
         self._ajustar_anchos_numericos()
         if _id_sel in self._id_to_item:
@@ -5579,6 +5966,13 @@ class ProyectoView(QWidget):
                 val = child.data(5, Qt.UserRole)
                 if val is not None:
                     subtotal += float(val)
+                # Una partida no debería tener hijos, pero una BD de antes
+                # puede traer «01.03.01» bajo la partida 01.03. El total de
+                # arriba (`calcular_totales`) y los reportes (por prefijo del
+                # ítem) SÍ cuentan esas hijas, así que el título también:
+                # si no, dos totales se contradicen.
+                if child.childCount():
+                    subtotal += self._calcular_totales_titulos(child)
         return subtotal
 
     def actualizar_total(self):
@@ -5591,8 +5985,46 @@ class ProyectoView(QWidget):
             _, totales = calcular_totales(self.pid)
             total = totales.get('total', cd)
         except Exception:
-            total = cd
+            totales, total = {}, cd
         self.lbl_total.setText(fmt(total, self._moneda, get_decimales_ppto()))
+        tip = self._tooltip_total(totales, total)
+        self.lbl_total.setToolTip(tip)
+        if hasattr(self, '_lbl_total_k'):
+            self._lbl_total_k.setToolTip(tip)
+
+    def _tooltip_total(self, totales: dict, total: float) -> str:
+        """Qué suma el total de arriba: costo directo de todo el proyecto y
+        cada línea activa del pie (issue #75). Así se ve si incluye o no el
+        IGV/IVA según cómo esté configurado el pie."""
+        import html
+        dec = get_decimales_ppto()
+        cd_all = totales.get('cd', total) if totales else total
+        filas = [(tr("Costo directo (todos los sub-presupuestos)"), cd_all)]
+        # El mismo rótulo que el «Resumen de costos» del Pie (y los reportes).
+        nombre_total = tr("PRESUPUESTO TOTAL")
+        try:
+            # El pie impreso (issue #56): sin pie configurado, `calcular_pie`
+            # no daba líneas y el desglose mostraba solo el costo directo
+            # sobre un total con gastos, utilidad e impuesto.
+            from core.pie import nombre_total as _nombre_total, pie_efectivo
+            nombre_total = _nombre_total(self.pid, nombre_total)
+            conn = get_db()
+            try:
+                lineas, _t = pie_efectivo(conn, self.pid, cd_all)
+            finally:
+                conn.close()
+            for l in lineas or []:
+                if l['tipo'] != 'subtotal':
+                    filas.append((l['nombre'], l['valor']))
+        except Exception:
+            pass
+        cuerpo = ''.join(
+            f"<tr><td>{html.escape(str(n))}</td><td align='right'>"
+            f"&nbsp;&nbsp;{fmt(v, self._moneda, dec)}</td></tr>" for n, v in filas)
+        return (f"<b>{tr('Total con el pie de presupuesto')}</b><table>{cuerpo}"
+                f"<tr><td><b>{html.escape(nombre_total)}</b></td><td align='right'>"
+                f"&nbsp;&nbsp;<b>{fmt(total, self._moneda, dec)}</b></td></tr></table>"
+                f"{tr('Las líneas se activan o quitan en el Pie de presupuesto.')}")
 
     # ── Decimales de Configuración ─────────────────────────────────────────
     # El proyecto sigue vivo en el stack mientras se va a Configuración, así
@@ -5613,6 +6045,9 @@ class ProyectoView(QWidget):
             pass
         if pintados is not None and pintados != self._huella_decimales():
             QTimer.singleShot(0, self._repintar_por_decimales)
+        # El perfil de atajos se cambia en Configuración con el proyecto vivo.
+        if hasattr(self, '_atajos_arbol'):
+            self._aplicar_perfil_atajos()
 
     def _repintar_por_decimales(self):
         self.recargar_partidas()
@@ -5623,6 +6058,36 @@ class ProyectoView(QWidget):
             self.cargar_resumen()
         if self._partida_actual_id:
             self.cargar_acu(self._partida_actual_id)
+
+    @staticmethod
+    def _texto_desperdicio(desperdicio) -> str:
+        d = float(desperdicio or 0)
+        return f"{d:g}" if d else ''
+
+    def _desp_editable_fila(self, row: int) -> bool:
+        """¿Se edita el % de desperdicio en esta fila? Solo MAT y SC con
+        cantidad propia (`admite_desperdicio`); no cabeceras ni sub-partidas."""
+        ids = getattr(self, '_acu_row_ids', [])
+        if row >= len(ids) or ids[row] == -1 or row in getattr(self, '_acu_subs', {}):
+            return False
+        tipo = self.tbl_acu.item(row, 0)
+        und = self.tbl_acu.item(row, 2)
+        return admite_desperdicio(tipo.text() if tipo else '',
+                                  und.text() if und else '')
+
+    def _celda_desperdicio(self, r: int, it: dict):
+        """Celda «Desp. %» de una fila del ACU. Con desperdicio, Cantidad y
+        Desp. dicen en su tooltip la cantidad efectiva, la del parcial."""
+        cell = QTableWidgetItem(self._texto_desperdicio(it['desperdicio']))
+        cell.setBackground(_NEUTRAL_BG)
+        cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.tbl_acu.setItem(r, _COL_DESP_ACU, cell)
+        if it['desperdicio']:
+            ef = fmt_doc(it['cantidad'] or 0, get_decimales_cant_acu(it['tipo']),
+                         moneda=self._moneda, miles=False)
+            tip = tr("Cantidad con desperdicio: {cantidad}").format(cantidad=ef)
+            cell.setToolTip(tip)
+            self.tbl_acu.item(r, 4).setToolTip(tip)
 
     def _texto_cuadrilla(self, tipo, unidad, cuadrilla) -> str:
         """Texto de la celda Cuadrilla del ACU en pantalla: el número solo
@@ -5715,6 +6180,7 @@ class ProyectoView(QWidget):
         self._acu_subs, self._acu_hojas_sub = {}, {}
         self.tbl_acu.setRowCount(0)
         self.lbl_acu_titulo.setText(tr("Seleccione una partida"))
+        self._btn_acu_vinculo.hide()
         self.inp_rend.setText("")
         self.lbl_rend_unidad.setText("")
 
@@ -5740,6 +6206,7 @@ class ProyectoView(QWidget):
         self.lbl_acu_titulo.setText(titulo)
         self.lbl_spec_titulo.setText(titulo)
         self.lbl_met_titulo.setText(titulo)
+        self._refrescar_vinculo_acu(part_id)
 
         self._acu_partida_global = _partida_global(partida['unidad'])
 
@@ -5810,7 +6277,8 @@ class ProyectoView(QWidget):
 
             bg     = ACU_COLOR.get(tipo, QColor("#FFFFFF"))
             precio = it['precio'] or 0
-            cant   = it['cantidad'] or 0
+            # La neta, la que se teclea; el parcial ya va con desperdicio.
+            cant   = it['cantidad_neta'] or 0
             cuad   = it['cuadrilla'] or 0
 
             # Col 0: badge de tipo
@@ -5856,6 +6324,7 @@ class ProyectoView(QWidget):
             inei = _celda_inei(it)
             inei.setBackground(_NEUTRAL_BG)
             self.tbl_acu.setItem(r, _COL_INEI_ACU, inei)
+            self._celda_desperdicio(r, it)
             if it['sub_partida_id']:
                 sid = it['sub_partida_id']
                 self._acu_subs[r] = sid
@@ -5921,6 +6390,18 @@ class ProyectoView(QWidget):
                 ids.extend(self._partidas_bajo_titulo(child))
         return ids
 
+    _TECLAS_FILTRO_INS = (('Ctrl+1', 'MO'), ('Ctrl+2', 'MAT'), ('Ctrl+3', 'EQ'),
+                          ('Ctrl+4', None), ('Ctrl+5', 'SC'))
+    _NOMBRE_TIPO_INS = {'MO': N_("Mano de obra"), 'MAT': N_("Materiales"),
+                        'EQ': N_("Equipos"), 'SC': N_("Subcontratos")}
+
+    def filtrar_insumos_tipo(self, tipo):
+        """Muestra solo los insumos de `tipo` (MO/MAT/EQ/SC; None = todos)
+        en la pestaña Insumos. Los subtotales del pie siguen siendo los de
+        todos los tipos."""
+        self._ins_tipo_filtro = tipo if tipo in self._NOMBRE_TIPO_INS else None
+        self.cargar_insumos(self._ins_estado)
+
     def cargar_insumos(self, estado: 'int | list[int] | None' = None):
         """
         estado=None       → insumos totales del proyecto
@@ -5973,10 +6454,19 @@ class ProyectoView(QWidget):
         except Exception:
             self._ins_catalogo = 0
 
+        from core.database import anotar_proveedores
+        hay_prov = anotar_proveedores(conn, rows)
         conn.close()
+        prov_f = self._actualizar_filtro_prov_ins(rows, hay_prov)
 
+        tipo_f = getattr(self, '_ins_tipo_filtro', None)
+        if tipo_f:
+            label = f"{label}  ·  {tr(self._NOMBRE_TIPO_INS[tipo_f]).upper()}"
         if hasattr(self, 'lbl_ins_titulo'):
             self.lbl_ins_titulo.setText(label)
+            self.lbl_ins_titulo.setToolTip(tr(
+                "Ctrl+1 mano de obra · Ctrl+2 materiales · Ctrl+3 equipos ·"
+                " Ctrl+5 subcontratos · Ctrl+4 todos"))
 
         tipo_color = {'MO': QColor("#FFF9C4"), 'MAT': QColor("#E8F5E9"),
                       'EQ': QColor("#ECEFF1"), 'SC': QColor("#F3EAFA")}
@@ -5990,7 +6480,17 @@ class ProyectoView(QWidget):
         self.tbl_ins.setRowCount(0)
         for row in rows:
             desc = row['descripcion'] or ''
-            if buscar and buscar not in norm_busqueda(desc):
+            prov = row.get('proveedor') or ''
+            if buscar and buscar not in norm_busqueda(desc) and not (
+                    prov and buscar in norm_busqueda(prov)):
+                continue
+            if prov_f and prov != ('' if prov_f == _SIN_PROVEEDOR else prov_f):
+                continue
+            if tipo_f and (row['tipo'] or 'MAT') != tipo_f:
+                # Fuera del filtro de grupo, pero cuenta en los subtotales.
+                _t = row['tipo'] or 'MAT'
+                totales_tipo[_t] = totales_tipo.get(_t, 0.0) + _rn(
+                    float(row['parcial_total'] or 0), dec)
                 continue
             ri = self.tbl_ins.rowCount()
             self.tbl_ins.insertRow(ri)
@@ -6054,6 +6554,12 @@ class ProyectoView(QWidget):
             inei = _celda_inei(row)
             inei.setBackground(bg)
             self.tbl_ins.setItem(ri, _COL_INEI_INS, inei)
+            if hay_prov:
+                it_prov = QTableWidgetItem(prov)
+                it_prov.setBackground(bg)
+                it_prov.setToolTip(tip_ins)
+                self.tbl_ins.setItem(ri, _COL_PROV_INS, it_prov)
+        self.tbl_ins.setColumnHidden(_COL_PROV_INS, not hay_prov)
         self.tbl_ins.setSortingEnabled(True)
 
         es_total = estado is None
@@ -6093,6 +6599,30 @@ class ProyectoView(QWidget):
         if not getattr(self, '_ed_presupuesto', True):
             self._strip_table_editable_flags(self.tbl_ins)
 
+    def _actualizar_filtro_prov_ins(self, rows: list, hay_prov: bool) -> str:
+        """Rellena el combo de proveedores con los de estos insumos sin
+        perder la elección; devuelve el filtro activo ('' = todos)."""
+        cmb = getattr(self, 'cmb_prov_ins', None)
+        if cmb is None:
+            return ''
+        actual = cmb.currentData() or ''
+        provs = sorted({r['proveedor'] for r in rows if r.get('proveedor')},
+                       key=str.lower)
+        cmb.blockSignals(True)
+        try:
+            cmb.clear()
+            cmb.addItem(tr("Todos los proveedores"), "")
+            for p in provs:
+                cmb.addItem(p, p)
+            if provs:
+                cmb.addItem(tr("Sin proveedor"), _SIN_PROVEEDOR)
+            i = cmb.findData(actual)
+            cmb.setCurrentIndex(i if i >= 0 else 0)
+        finally:
+            cmb.blockSignals(False)
+        cmb.setVisible(hay_prov or bool(actual))
+        return cmb.currentData() or ''
+
     def _ins_doble_clic_recurso(self, ri: int, col: int):
         if not self._ed_presupuesto:
             return
@@ -6114,9 +6644,10 @@ class ProyectoView(QWidget):
         datos = dlg.datos()
         conn = get_db()
         conn.execute(
-            "UPDATE recursos SET descripcion=?, unidad=?, tipo=?, indice_inei=? WHERE id=?",
+            "UPDATE recursos SET descripcion=?, unidad=?, tipo=?, indice_inei=?, "
+            "proveedor=? WHERE id=?",
             (datos['descripcion'], datos['unidad'], datos['tipo'],
-             datos['indice_inei'], recurso_id)
+             datos['indice_inei'], datos['proveedor'], recurso_id)
         )
         conn.commit()
         conn.close()
@@ -6224,8 +6755,8 @@ class ProyectoView(QWidget):
 
     def _guardar_precio_insumo_inline(self, recurso_id: int, nuevo_precio: float):
         """Actualiza acu_items.precio en el proyecto y recalcula partidas afectadas."""
+        conn = get_db()
         try:
-            conn = get_db()
             # sub-partidas: incluidas (no es un listado del presupuesto).
             conn.execute(
                 """UPDATE acu_items SET precio=?
@@ -6242,14 +6773,17 @@ class ProyectoView(QWidget):
             for (pid_af,) in afectadas:
                 _recalcular_pu(conn, pid_af)
             conn.commit()
-            conn.close()
-            self.recargar_partidas()
-            self.actualizar_total()
-            if self._partida_actual_id:
-                self.cargar_acu(self._partida_actual_id)
         except Exception as e:
+            conn.rollback()
             import traceback; traceback.print_exc()
             print(f"[precio_insumo] ERROR: {e}")
+            return
+        finally:
+            conn.close()     # sin cerrar, la transacción a medias bloquea la base
+        self.recargar_partidas()
+        self.actualizar_total()
+        if self._partida_actual_id:
+            self.cargar_acu(self._partida_actual_id)
 
     def _unificar_precio_insumo(self, recurso_id: int, precio: float,
                                  desc: str = ""):
@@ -6597,7 +7131,7 @@ class ProyectoView(QWidget):
             # cantidades en lugar de simplemente cambiar el id.
             placeholders = ','.join('?' * len(part_ids))
             colisiones = conn.execute(
-                f"SELECT partida_id, id, cuadrilla, cantidad, precio"
+                f"SELECT partida_id, id, cuadrilla, cantidad, precio, desperdicio"
                 f" FROM acu_items"
                 f" WHERE recurso_id=? AND sub_partida_id IS NULL"
                 f" AND partida_id IN ({placeholders})",
@@ -6609,7 +7143,7 @@ class ProyectoView(QWidget):
             n_simples = 0
             for pid_aff in part_ids:
                 viejo = conn.execute(
-                    "SELECT id, cuadrilla, cantidad, precio FROM acu_items"
+                    "SELECT id, cuadrilla, cantidad, precio, desperdicio FROM acu_items"
                     " WHERE recurso_id=? AND partida_id=?"
                     " AND sub_partida_id IS NULL",
                     (recurso_id_viejo, pid_aff)
@@ -6622,7 +7156,12 @@ class ProyectoView(QWidget):
                     # borrar el viejo. Para precio override, conservar el del
                     # item destino (no del nuevo) salvo que sea NULL.
                     cuad_total = (col['cuadrilla'] or 0) + (viejo['cuadrilla'] or 0)
-                    cant_total = (col['cantidad'] or 0) + (viejo['cantidad'] or 0)
+                    # Lo que se suma, a la cuenta del desperdicio de la línea
+                    # que queda: la cantidad efectiva no cambia (issue #59).
+                    from core.database import factor_desperdicio
+                    cant_total = ((col['cantidad'] or 0) + (viejo['cantidad'] or 0)
+                                  * factor_desperdicio(viejo['desperdicio'])
+                                  / factor_desperdicio(col['desperdicio']))
                     conn.execute(
                         "UPDATE acu_items SET cuadrilla=?, cantidad=? WHERE id=?",
                         (cuad_total, cant_total, col['id'])
@@ -6634,6 +7173,11 @@ class ProyectoView(QWidget):
                         "UPDATE acu_items SET recurso_id=? WHERE id=?",
                         (nuevo_id, viejo['id'])
                     )
+                    rn = conn.execute("SELECT tipo, unidad FROM recursos WHERE id=?",
+                                      (nuevo_id,)).fetchone()
+                    if rn and not admite_desperdicio(rn['tipo'], rn['unidad']):
+                        conn.execute("UPDATE acu_items SET desperdicio=0 WHERE id=?",
+                                     (viejo['id'],))
                     n_simples += 1
                 # Recalcular PU de la partida afectada
                 _recalcular_pu(conn, pid_aff)
@@ -6940,7 +7484,9 @@ class ProyectoView(QWidget):
         n_max = profundidad_titulos(self.tree.invisibleRootItem())
         act = m.addAction(tr("Todos"))
         act.setCheckable(True)
-        act.setChecked(self._nivel_visible is None)
+        _nv = None if getattr(self, '_nivel_esquema', False) else self._nivel_visible
+        act.setChecked(self._nivel_visible is None
+                       and getattr(self, '_rama_visible', None) is None)
         act.triggered.connect(lambda: self.mostrar_hasta_nivel(None))
         if n_max:
             m.addSeparator()
@@ -6949,19 +7495,146 @@ class ProyectoView(QWidget):
             a = QWidgetAction(m)
             a.setText(texto)
             a.setCheckable(True)
-            a.setChecked(self._nivel_visible == n)
+            a.setChecked(_nv == n)
             a.setDefaultWidget(_FilaNivelMenu(
-                texto, _nivel_fg(n), self._nivel_visible == n,
+                texto, _nivel_fg(n), _nv == n,
                 lambda n=n: self.mostrar_hasta_nivel(n), m))
             m.addAction(a)
+        # PowerCost: «Expandir solo el título seleccionado».
+        m.addSeparator()
+        a_rama = m.addAction(tr("Expandir solo el título seleccionado"),
+                             self.expandir_solo_seleccion)
+        a_rama.setEnabled(bool(self.tree.selectedItems()))
 
-    def mostrar_hasta_nivel(self, nivel):
+    def mostrar_hasta_nivel(self, nivel, solo_titulos: bool = True):
         """Abre el árbol hasta `nivel` (None = todo) y lo recuerda para las
         recargas. Si la partida seleccionada queda oculta, se mantiene
-        seleccionada: la búsqueda y la edición ya expanden sus ancestros."""
+        seleccionada: la búsqueda y la edición ya expanden sus ancestros.
+
+        `solo_titulos` es el «≡» (#6: solo títulos); False es «Esquema ▸
+        Contraer hasta el nivel N», que muestra todas las filas de
+        profundidad ≤ N (`contraer_hasta_nivel`)."""
         self._nivel_visible = nivel
-        expandir_hasta_nivel(self.tree.invisibleRootItem(), nivel)
+        self._nivel_esquema = not solo_titulos
+        self._rama_visible = None
+        (expandir_hasta_nivel if solo_titulos else contraer_hasta_nivel)(
+            self.tree.invisibleRootItem(), nivel)
         self.tree.resizeColumnToContents(0)
+
+    def expandir_solo_seleccion(self):
+        """Abre solo el título seleccionado (o el de la partida
+        seleccionada) y cierra el resto; se recuerda en las recargas como
+        el nivel de «≡»."""
+        sel = self.tree.selectedItems() or (
+            [self.tree.currentItem()] if self.tree.currentItem() else [])
+        if not sel:
+            return
+        titulo = expandir_solo_rama(self.tree.invisibleRootItem(), sel[0])
+        if titulo is None:          # partida suelta en la raíz: todo cerrado
+            return
+        self._nivel_visible = None
+        self._rama_visible = titulo.data(0, Qt.UserRole)
+        self.tree.scrollToItem(sel[0])
+        self.tree.resizeColumnToContents(0)
+
+    _NOMBRES_ORDEN = {
+        'parcial':    N_("Por parcial (mayor primero)"),
+        'alfabetico': N_("Alfabético"),
+        'metrado':    N_("Por metrado (mayor primero)"),
+    }
+
+    def ordenar_vista(self, orden):
+        """Ordena la VISTA dentro de cada título (None = orden original).
+        No guarda nada: ni el `item` ni el orden cambian en la base."""
+        orden = orden if orden in ORDENES_VISTA else None
+        self.tree.orden_vista = orden
+        # Arrastrar en una vista ordenada guardaría ese orden: se apaga.
+        self.tree.setDragEnabled(orden is None)
+        ordenar_arbol(self.tree, orden)
+        b = getattr(self, '_btn_orden_vista', None)
+        if b is not None:
+            b.setVisible(orden is not None)
+            if orden is not None:
+                b.setText(tr("Vista ordenada: {orden}. El orden guardado no cambia"
+                             " — clic aquí para volver al orden original.").format(
+                    orden=tr(self._NOMBRES_ORDEN[orden]).lower()))
+        if self.tree.currentItem() is not None:
+            self.tree.scrollToItem(self.tree.currentItem())
+
+    def _quitar_orden_vista(self):
+        """Antes de mover, insertar, pegar o borrar: vuelve al orden
+        guardado, porque esas acciones renumeran desde lo que se ve."""
+        if self.tree.orden_vista is not None:
+            self.ordenar_vista(None)
+
+    def _menu_orden_vista(self, menu):
+        sub = menu.addMenu(tr("Ordenar vista"))
+        actual = self.tree.orden_vista
+        for clave, nombre in [(None, N_("Orden original"))] + list(
+                self._NOMBRES_ORDEN.items()):
+            a = sub.addAction(tr(nombre), lambda c=clave: self.ordenar_vista(c))
+            a.setCheckable(True)
+            a.setChecked(actual == clave)
+        return sub
+
+    _NOMBRES_SEP = (('', N_("Sin separador")), ('simple', N_("Línea simple")),
+                    ('gruesa', N_("Línea gruesa")), ('doble', N_("Línea doble")))
+
+    def _menu_separador(self, menu):
+        """Separador de PowerCost: una línea debajo de la fila (o de las
+        seleccionadas), en pantalla y en el PDF del presupuesto."""
+        sub = menu.addMenu(tr("Separador debajo"))
+        sel = [it for it in self.tree.selectedItems() if it.data(0, Qt.UserRole)]
+        actual = {it.data(0, Qt.UserRole + 2) or '' for it in sel}
+        for clave, nombre in self._NOMBRES_SEP:
+            a = sub.addAction(tr(nombre), lambda c=clave: self.poner_separador(c))
+            a.setCheckable(True)
+            a.setChecked(actual == {clave})
+        return sub
+
+    def poner_separador(self, tipo: str):
+        if not self._require_editable(N_("poner separadores")):
+            return
+        from core.partidas_ops import fijar_separador
+        ids = [it.data(0, Qt.UserRole) for it in self.tree.selectedItems()
+               if it.data(0, Qt.UserRole)]
+        if not ids:
+            return
+        conn = get_db()
+        try:
+            fijar_separador(conn, ids, tipo)
+            conn.commit()
+        finally:
+            conn.close()
+        for i in ids:
+            nodo = self._id_to_item.get(i)
+            if nodo is not None:
+                nodo.setData(0, Qt.UserRole + 2, tipo or None)
+        self.tree.viewport().update()
+
+    MIN_NIVELES_ESQUEMA = 2
+
+    def _menu_esquema(self, menu):
+        """Submenú «Esquema» del menú del árbol (como PowerCost): contraer
+        hasta el nivel N, expandir todo y expandir solo lo seleccionado.
+
+        Ofrece un nivel por cada nivel de título del árbol
+        (`profundidad_titulos`), con un mínimo de MIN_NIVELES_ESQUEMA: antes
+        el tope fijo en 4 (y en la práctica 1–3) no llegaba a los títulos
+        más hondos."""
+        sub = menu.addMenu(tr("Esquema"))
+        n_max = max(profundidad_titulos(self.tree.invisibleRootItem()),
+                    self.MIN_NIVELES_ESQUEMA)
+        for n in range(1, n_max + 1):
+            sub.addAction(tr("Contraer hasta el nivel {n}").format(n=n),
+                          lambda n=n: self.mostrar_hasta_nivel(n, solo_titulos=False))
+        if n_max:
+            sub.addSeparator()
+        sub.addAction(tr("Expandir todo"), lambda: self.mostrar_hasta_nivel(None))
+        a = sub.addAction(tr("Expandir solo el título seleccionado"),
+                          self.expandir_solo_seleccion)
+        a.setEnabled(bool(self.tree.selectedItems()))
+        return sub
 
     def recalcular(self):
         conn = get_db()
@@ -6987,6 +7660,26 @@ class ProyectoView(QWidget):
         """Llamado tras drag & drop: recarga colores y totales sin perder la selección."""
         self.recargar_partidas()   # conserva la selección
         self.actualizar_total()
+        self._refrescar_titulo_partida()
+
+    def _refrescar_titulo_partida(self):
+        """Mover o cambiar de nivel renumera: el rótulo «ítem  descripción»
+        del ACU, Especificaciones y Metrados seguía con el código viejo
+        (01.04.01 tras volver a 01.05 con Shift+Tab)."""
+        pid = self._partida_actual_id
+        if not pid:
+            return
+        conn = get_db()
+        row = conn.execute("SELECT item, descripcion, es_subanalisis FROM partidas"
+                           " WHERE id=?", (pid,)).fetchone()
+        conn.close()
+        if not row:
+            return
+        titulo = f"{row['item']}  {row['descripcion']}"
+        if row['es_subanalisis']:
+            titulo = tr("Sub-partida {titulo}").format(titulo=titulo)
+        for lbl in (self.lbl_acu_titulo, self.lbl_spec_titulo, self.lbl_met_titulo):
+            lbl.setText(titulo)
 
     def _deseleccionar(self):
         self.tree.clearSelection()
@@ -6997,6 +7690,15 @@ class ProyectoView(QWidget):
         if self.tabs.currentIndex() == 1:
             self.cargar_insumos()
 
+    def _nombre_perfil_atajos(self) -> str:
+        from core import atajos as _at
+        return _at.nombre(self._perfil_atajos_aplicado)
+
+    def _atajos_arbol_filas(self) -> list:
+        """Filas (teclas, qué hace) del árbol con el perfil activo (#67)."""
+        from core import atajos as _at
+        return _at.filas_arbol(self._perfil_atajos_aplicado)
+
     def _mostrar_atajos(self):
         """Muestra un diálogo con todos los atajos de teclado del proyecto,
         distribuidos en 3 columnas balanceadas."""
@@ -7004,6 +7706,7 @@ class ProyectoView(QWidget):
                                           QDialogButtonBox, QGridLayout, QWidget,
                                           QFrame)
         from PySide6.QtGui import QPalette, QColor as _QColor
+        from core import atajos as _at
 
         dlg = QDialog()
         dlg.setWindowTitle(tr("Atajos de teclado"))
@@ -7031,23 +7734,19 @@ class ProyectoView(QWidget):
         vl.setContentsMargins(16, 12, 16, 12)
         vl.setSpacing(10)
 
+        lbl_perfil = QLabel(
+            tr("Perfil de atajos: <b>{perfil}</b> — se cambia en "
+               "Configuración ▸ Apariencia.").format(
+                perfil=self._nombre_perfil_atajos()))
+        lbl_perfil.setObjectName("perfil_atajos")
+        vl.addWidget(lbl_perfil)
+
         # Tres columnas balanceadas (~12 items c/u). Cada columna agrupa
         # secciones relacionadas verticalmente.
         columnas = [
             # Columna 1
             [
-                (tr('Generales'), [
-                    ('F1',                 tr('Mostrar este diálogo')),
-                    ('F5',                 tr('Recalcular precios y totales')),
-                    ('Ctrl+Z / Ctrl+Y',    tr('Deshacer / Rehacer')),
-                    ('Ctrl+H',             tr('Buscar y reemplazar')),
-                    ('Esc',                tr('Deseleccionar partida')),
-                    ('Ctrl+F',             tr('Enfocar buscador del topbar')),
-                    ('Ctrl+N',             tr('Nuevo proyecto')),
-                    ('Ctrl+O',             tr('Abrir otro proyecto')),
-                    ('Ctrl+P',             tr('Imprimir reporte')),
-                    ('Ctrl+R',             tr('Centro de Reportes')),
-                ]),
+                (tr('Generales'), _at.filas_generales()),
                 (tr('Cronograma — Gantt'), [
                     (tr('Ctrl + rueda'),       tr('Zoom horizontal (acercar/alejar)')),
                     (tr('Rueda'),              tr('Scroll vertical sincronizado')),
@@ -7058,21 +7757,8 @@ class ProyectoView(QWidget):
             ],
             # Columna 2 — la más larga
             [
-                (tr('Árbol de partidas'), [
-                    ('Insert',             tr('Insertar partida hermana')),
-                    ('Ctrl+Insert',        tr('Insertar título / rama')),
-                    ('F2',                 tr('Editar partida seleccionada')),
-                    ('Ctrl+D',             tr('Duplicar partida')),
-                    (tr('Supr / Delete'),      tr('Eliminar partida(s)')),
-                    ('Ctrl+C / Ctrl+V',    tr('Copiar / Pegar + subárbol')),
-                    ('Ctrl+X',             tr('Cortar (copia y elimina)')),
-                    ('Alt+↑ / Alt+↓',      tr('Mover arriba / abajo')),
-                    ('Alt+← / Alt+→',      tr('Subir / bajar nivel')),
-                    (tr('Ctrl+Inicio'),        tr('Ir a la primera partida')),
-                    (tr('Ctrl+Fin'),           tr('Ir a la última partida')),
-                    (tr('Doble clic'),         tr('Editar metrado inline')),
-                    (tr('Clic derecho'),       tr('Menú de partida')),
-                ]),
+                (tr('Árbol de partidas — perfil {perfil}').format(
+                    perfil=self._nombre_perfil_atajos()), self._atajos_arbol_filas()),
             ],
             # Columna 3
             [
@@ -7083,6 +7769,8 @@ class ProyectoView(QWidget):
                     (tr('Doble clic'),         tr('Editar valor de la celda')),
                     ('Tab / Shift+Tab',    tr('Navegar entre celdas')),
                     ('Alt+↑ / Alt+↓',      tr('Subir / bajar insumo del ACU')),
+                    ('Ctrl+1 / 2 / 3 / 5', tr('Insumos: solo MO / MAT / EQ / SC')),
+                    ('Ctrl+4',             tr('Insumos: todos los tipos')),
                 ]),
                 (tr('Predecesoras (columna "Pred.")'), [
                     ('5',                  tr('FS: inicia cuando 5 termina')),
@@ -7135,6 +7823,12 @@ class ProyectoView(QWidget):
         bb.accepted.connect(dlg.accept)
         bb.button(QDialogButtonBox.Close).clicked.connect(dlg.accept)
         vl.addWidget(bb)
+        # El alto fijo de 540 recortaba las descripciones de dos líneas con
+        # el perfil PowerCost (seis filas más por F6–F11): se pide el alto
+        # que el contenido necesita a ese ancho, sin pasar de la pantalla.
+        alto = vl.totalHeightForWidth(dlg.width())
+        pantalla = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        dlg.resize(dlg.width(), max(dlg.height(), min(alto, pantalla.height() - 60)))
         dlg.exec()
 
     def _on_partida_seleccionada(self, current, previous):
@@ -7314,15 +8008,42 @@ class ProyectoView(QWidget):
     # CRUD Partidas
     # ══════════════════════════════════════════════════════════════════════════
 
+    def _tecla_menu(self, accion: str) -> str:
+        """«\t<tecla>» del perfil de atajos activo para rotular una fila del
+        menú del árbol ('' si el perfil no le da tecla). Solo TEXTO: el
+        atajo de verdad es el QShortcut de `_aplicar_perfil_atajos`; un
+        `setShortcut` en la acción lo duplicaría y Qt, con dos dueños, no
+        dispara ninguno (lo que pasó con F1, 860f8c0)."""
+        from core import atajos as _at
+        teclas = _at.teclas().get(accion) or []
+        if not teclas:
+            return ''
+        return '\t' + QKeySequence(teclas[0]).toString(QKeySequence.NativeText)
+
     def _menu_partida(self, pos):
         item = self.tree.itemAt(pos)
         menu = QMenu(self)
         seleccionados = self.tree.selectedItems()
         n_sel = len([it for it in seleccionados if it.data(0, Qt.UserRole)])
+        _k = self._tecla_menu
+        _supr = '\t' + tr("Supr")     # QShortcut «Delete» de la vista
 
-        menu.addAction(tr("Agregar partida"),  self._nueva_partida)
-        menu.addAction(tr("Agregar título"),   self._nuevo_titulo)
+        menu.addAction(tr("Agregar partida") + _k('partida'),  self._nueva_partida)
+        # Cada fila con el mismo slot que su tecla en `_aplicar_perfil_atajos`
+        # (prueba en Windows, 29-11: «Agregar título» abría el subtítulo y
+        # rotulaba Shift+Ins). Título = hermano de lo seleccionado (Ctrl+Ins);
+        # subtítulo = dentro del título seleccionado, o en la raíz sin
+        # selección (Shift+Ins).
+        menu.addAction(tr("Agregar título") + _k('titulo'),
+                       self._nuevo_titulo_mismo_nivel)
+        menu.addAction(tr("Agregar subtítulo") + _k('subtitulo'),
+                       self._nuevo_titulo)
         menu.addAction(tr("Seleccionar todo") + "\tCtrl+A", self.tree.selectAll)
+        menu.addAction(tr("Renumerar ítems"), self._renumerar_items)
+        self._menu_esquema(menu)
+        self._menu_orden_vista(menu)
+        if item is not None:
+            self._menu_separador(menu)
         # Pegar siempre visible si hay clipboard
         if _pclip.hay_clipboard():
             menu.addSeparator()
@@ -7334,8 +8055,13 @@ class ProyectoView(QWidget):
             menu.addSeparator()
             pid = item.data(0, Qt.UserRole)
             if n_sel <= 1:
-                menu.addAction(tr("Editar"),    lambda: self._editar_partida(pid))
-                menu.addAction(tr("Duplicar"),  lambda: self._duplicar_partida(pid))
+                menu.addAction(tr("Editar") + _k('editar'),
+                               lambda: self._editar_partida(pid))
+                menu.addAction(tr("Duplicar") + _k('duplicar'),
+                               lambda: self._duplicar_partida(pid))
+                if pid and not item.data(0, Qt.UserRole + 1):
+                    menu.addAction(tr("Duplicar con ACU vinculado"),
+                                   lambda: self._duplicar_partida(pid, vincular=True))
                 menu.addSeparator()
                 menu.addAction(tr("Copiar") + "\tCtrl+C", lambda: self._copiar_partidas_seleccionadas())
                 sub_caso = menu.addMenu(tr("Cambiar texto") + "…")
@@ -7344,7 +8070,8 @@ class ProyectoView(QWidget):
                 sub_caso.addAction("lowercase",            lambda: self._cambiar_caso(pid, str.lower))
                 sub_caso.addAction("Title Case",           lambda: self._cambiar_caso(pid, str.title))
                 menu.addSeparator()
-                menu.addAction(tr("Eliminar"), lambda: self._eliminar_partida(pid, item.text(1)))
+                menu.addAction(tr("Eliminar") + _supr,
+                               lambda: self._eliminar_partida(pid, item.text(1)))
             else:
                 ids = [(it.data(0, Qt.UserRole), it.text(1))
                        for it in seleccionados if it.data(0, Qt.UserRole)]
@@ -7353,7 +8080,7 @@ class ProyectoView(QWidget):
                     lambda: self._copiar_partidas_seleccionadas()
                 )
                 menu.addAction(
-                    tr("Eliminar {n_sel} partidas seleccionadas").format(n_sel=n_sel),
+                    tr("Eliminar {n_sel} partidas seleccionadas").format(n_sel=n_sel) + _supr,
                     lambda: self._eliminar_partidas_multiple(ids)
                 )
         # Imprimir la selección — vale con una o con varias. Un título
@@ -7361,6 +8088,20 @@ class ProyectoView(QWidget):
         # criterio que Copiar); lo que se imprime son las partidas reales,
         # que son las que tienen ACU/metrado/spec.
         pids_impr = self._pids_imprimibles(seleccionados)
+        if pids_impr:
+            menu.addSeparator()
+            menu.addAction(tr("Multiplicar metrado por un factor…"),
+                           self._multiplicar_metrado)
+            menu.addAction(tr("Ajustar a un importe…"),
+                           lambda: self._ajustar_importe())
+            menu.addAction(tr("Asignar ACU de la biblioteca…"),
+                           self._asignar_acu_biblioteca)
+            if len(pids_impr) >= 2:
+                menu.addAction(tr("Vincular ACU…"),
+                               lambda: self._vincular_acu(pids_impr))
+            if self._hay_vinculadas(pids_impr):
+                menu.addAction(tr("Desvincular ACU"),
+                               lambda: self._desvincular_acu(pids_impr))
         if item is not None and len(pids_impr) == 1 and n_sel == 1:
             menu.addSeparator()
             menu.addAction(tr("Modelo BIM") + "…",
@@ -7369,7 +8110,8 @@ class ProyectoView(QWidget):
             menu.addSeparator()
             _n = len(pids_impr)
             menu.addAction(
-                tr("Imprimir") + f" {_n} partida{'s' if _n != 1 else ''}…",
+                tr("Imprimir 1 partida…") if _n == 1
+                else tr("Imprimir {n} partidas…").format(n=_n),
                 lambda: self._imprimir_seleccion(pids_impr)
             )
         menu.exec(self.tree.mapToGlobal(pos))
@@ -7395,6 +8137,94 @@ class ProyectoView(QWidget):
         for it in seleccionados:
             _bajar(it)
         return pids
+
+    def _multiplicar_metrado(self):
+        """«Multiplicar por un factor» de PowerCost: el metrado de las
+        partidas seleccionadas (un título trae todas las suyas) × factor,
+        en una sola transacción; Ctrl+Z lo deshace de una vez. Las que
+        tienen planilla reciben una fila de ajuste (ver
+        `partidas_ops.multiplicar_metrados`)."""
+        if not self._require_editable(N_("multiplicar metrados")):
+            return
+        from core.partidas_ops import multiplicar_metrados
+        ids = self._pids_imprimibles(self.tree.selectedItems())
+        if not ids:
+            QMessageBox.information(self, tr("Multiplicar metrado"), tr(
+                "Selecciona partidas o un título en el árbol."))
+            return
+        texto = tr("Metrado × factor en {n} partida(s). Las que tienen planilla"
+                   " de metrados reciben una fila «Factor ×…» al final; las de"
+                   " planilla de acero no se tocan.").format(n=len(ids))
+        from PySide6.QtWidgets import QInputDialog
+        factor, ok = QInputDialog.getDouble(
+            self, tr("Multiplicar metrado"), texto + "\n\n" + tr("Factor:"),
+            1.10, 0.0001, 1_000_000.0, 4)
+        if not ok or factor == 1:
+            return
+        # La planilla abierta en el panel se guarda antes y se relee después:
+        # si no, su guardado silencioso borraría la fila de ajuste.
+        panel = getattr(self, '_met_panel_pid', None)
+        if panel in ids and getattr(self, '_met_modo', 'met') == 'met':
+            self._metrado_guardar_silencioso()
+        conn = get_db()
+        try:
+            res = multiplicar_metrados(conn, ids, factor)
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            QMessageBox.critical(self, tr("Multiplicar metrado"),
+                                 tr("No se pudo guardar:\n{e}").format(e=e))
+            return
+        finally:
+            conn.close()
+        self.recargar_partidas()
+        if panel in res['por_planilla']:
+            self.cargar_metrados(panel)
+        if self.tabs.currentIndex() == 1:
+            self.cargar_insumos(self._ins_estado)
+        msg = tr("Metrado × {f} en {n} partida(s) — Ctrl+Z lo deshace.").format(
+            f=f"{factor:g}", n=len(res['cambiadas']))
+        if res['omitidas']:
+            msg += " " + tr("{n} con planilla de acero, sin cambios.").format(
+                n=len(res['omitidas']))
+        win = self.window()
+        if hasattr(win, 'statusBar') and win.statusBar():
+            win.statusBar().showMessage(msg, 6000)
+
+    def _ajustar_importe(self, modo=None):
+        """«Ajustar a un importe…» (issue #40): llevar el PRESUPUESTO TOTAL
+        a un importe dado escalando el ACU de todas las partidas o de las
+        seleccionadas, o el % de utilidad del pie. Vista previa antes;
+        un solo Ctrl+Z (ver `core.ajuste_importe`)."""
+        if not self._require_editable(N_("ajustar el presupuesto a un importe")):
+            return
+        if not self._require_editable(N_("ajustar el presupuesto a un importe"),
+                                      'pie'):
+            return
+        ids = self._pids_imprimibles(self.tree.selectedItems())
+        # La planilla abierta se guarda antes: el total debe ser el de la BD.
+        if getattr(self, '_met_panel_pid', None) is not None \
+                and getattr(self, '_met_modo', 'met') == 'met':
+            self._metrado_guardar_silencioso()
+        from views.ajuste_importe_dialog import AjusteImporteDialog
+        dlg = AjusteImporteDialog(self.pid, ids, self._moneda, modo=modo,
+                                  parent=self)
+        if not dlg.exec() or dlg.propuesta is None:
+            return
+        p = dlg.propuesta
+        self.recargar_partidas()
+        self.actualizar_total()
+        if self._partida_actual_id in p._partidas:
+            self.cargar_acu(self._partida_actual_id)
+        if self.tabs.currentIndex() == 1:
+            self.cargar_insumos(self._ins_estado)
+        if hasattr(self, '_pie_split'):
+            self._render_pie()
+        msg = tr("Presupuesto total ajustado a {t} — Ctrl+Z lo deshace.").format(
+            t=fmt(dlg.total_final, self._moneda, get_decimales_ppto()))
+        win = self.window()
+        if hasattr(win, 'statusBar') and win.statusBar():
+            win.statusBar().showMessage(msg, 6000)
 
     def _imprimir_seleccion(self, pids: list):
         """Abre el flujo de impresión de las partidas seleccionadas."""
@@ -7478,6 +8308,7 @@ class ProyectoView(QWidget):
         """
         if not self._require_editable(N_("pegar partidas")):
             return
+        self._quitar_orden_vista()
         if not _pclip.hay_clipboard():
             QMessageBox.information(self, tr("Pegar partidas"),
                                     tr("El portapapeles de partidas está vacío."))
@@ -7516,6 +8347,17 @@ class ProyectoView(QWidget):
                 tr("Pegadas {n_nuevos} raíz(es) {donde}.").format(n_nuevos=len(nuevos), donde=donde), 4000
             )
 
+    def _renumerar_items(self):
+        """Menú contextual «Renumerar ítems» (#69): vuelve a numerar el
+        sub-presupuesto a la vista en el orden del árbol, cerrando huecos."""
+        if not self._require_editable(N_("renumerar ítems")):
+            return
+        self._quitar_orden_vista()
+        self.tree._renumerar()
+        win = self.window()
+        if hasattr(win, 'statusBar') and win.statusBar():
+            win.statusBar().showMessage(tr("Ítems renumerados."), 3000)
+
     def _mover_arriba(self):
         if not self._require_editable(N_("mover partidas")):
             return
@@ -7525,6 +8367,16 @@ class ProyectoView(QWidget):
         if not self._require_editable(N_("mover partidas")):
             return
         self._mover_item(1)
+
+    def _mover_al_tope(self):
+        if not self._require_editable(N_("mover partidas")):
+            return
+        self._mover_item(-1, extremo=True)
+
+    def _mover_al_fondo(self):
+        if not self._require_editable(N_("mover partidas")):
+            return
+        self._mover_item(1, extremo=True)
 
     def _seleccion_nivel(self) -> list:
         """Ítems seleccionados en ORDEN VISUAL para subir/bajar nivel.
@@ -7564,6 +8416,7 @@ class ProyectoView(QWidget):
         (un nivel arriba). Con varias partidas, todas suben manteniendo orden."""
         if not self._require_editable(N_("reorganizar partidas")):
             return
+        self._quitar_orden_vista()
         items = [it for it in self._seleccion_nivel() if it.parent() is not None]
         if not items:
             return
@@ -7584,6 +8437,7 @@ class ProyectoView(QWidget):
         hijas de ese hermano, en su orden original."""
         if not self._require_editable(N_("reorganizar partidas")):
             return
+        self._quitar_orden_vista()
         items = self._seleccion_nivel()
         if not items:
             return
@@ -7595,6 +8449,13 @@ class ProyectoView(QWidget):
         destino = padre.child(idx - 1)
         if destino in items:
             return  # defensa: no anidar dentro de la propia selección
+        if not destino.data(0, Qt.UserRole + 1):
+            # Una partida no tiene hijos: solo se baja de nivel bajo un título.
+            win = self.window()
+            if hasattr(win, 'statusBar') and win.statusBar():
+                win.statusBar().showMessage(
+                    tr("Solo un título puede tener partidas dentro."), 4000)
+            return
         for it in items:
             p = it.parent() or self.tree.invisibleRootItem()
             p.takeChild(p.indexOfChild(it))
@@ -7603,22 +8464,29 @@ class ProyectoView(QWidget):
         self._restaurar_seleccion_nivel(items)
         self.tree._renumerar()
 
-    def _mover_item(self, direccion: int):
-        """Mueve el ítem seleccionado hacia arriba (-1) o abajo (+1) entre sus hermanos."""
+    def _mover_item(self, direccion: int, extremo: bool = False):
+        """Mueve el ítem seleccionado hacia arriba (-1) o abajo (+1) entre sus
+        hermanos. Con `extremo` va de una vez al primero o al último de su
+        nivel («Subir todo / Bajar todo» de PowerCost, Alt+Inicio / Alt+Fin)."""
+        self._quitar_orden_vista()
         item = self.tree.currentItem()
         if not item:
             return
         parent = item.parent() or self.tree.invisibleRootItem()
         idx = parent.indexOfChild(item)
         nuevo_idx = idx + direccion
-        if nuevo_idx < 0 or nuevo_idx >= parent.childCount():
+        if extremo:
+            nuevo_idx = 0 if direccion < 0 else parent.childCount() - 1
+        if nuevo_idx < 0 or nuevo_idx >= parent.childCount() or nuevo_idx == idx:
             return
         parent.takeChild(idx)
         parent.insertChild(nuevo_idx, item)
         self.tree.setCurrentItem(item)
+        es_partida = item.data(0, Qt.UserRole) and not item.data(0, Qt.UserRole + 1)
+        # `_renumerar` recarga el árbol (`partidas_reordenadas`): `item` ya no
+        # existe después; leerlo daba «C++ object already deleted».
         self.tree._renumerar()
-        # Actualizar parcial visible del ítem movido
-        if item.data(0, Qt.UserRole) and not item.data(0, Qt.UserRole + 1):
+        if es_partida:
             self.actualizar_total()
 
     def _cambiar_caso(self, part_id: int, fn):
@@ -7673,6 +8541,32 @@ class ProyectoView(QWidget):
             return
         from views.agregar_titulo_dialog import AgregarTituloDialog
         ctx_item, ctx_es_titulo = self._contexto_seleccion()
+        dlg = AgregarTituloDialog(
+            self.pid, self.usuario,
+            contexto_item=ctx_item,
+            contexto_es_titulo=ctx_es_titulo,
+            sub_presupuesto_id=self._sub_ppto_id,
+            parent=self
+        )
+        dlg.partidas_agregadas.connect(self._on_partidas_agregadas)
+        dlg.exec()
+
+    def _contexto_titulo_mismo_nivel(self) -> tuple[str | None, bool]:
+        """Contexto para un título HERMANO de lo seleccionado (Ctrl+Ins,
+        issue #67): con un título elegido, el nuevo cuelga de su padre (o va
+        a la raíz); con una partida, a su lado, como siempre. El subtítulo
+        (Shift+Ins) es «Agregar título» de toda la vida: dentro del título."""
+        ctx_item, ctx_es_titulo = self._contexto_seleccion()
+        if ctx_item and ctx_es_titulo:
+            padre = ctx_item.rpartition('.')[0]
+            return (padre, True) if padre else (None, False)
+        return ctx_item, ctx_es_titulo
+
+    def _nuevo_titulo_mismo_nivel(self):
+        if not self._require_editable(N_("agregar títulos")):
+            return
+        from views.agregar_titulo_dialog import AgregarTituloDialog
+        ctx_item, ctx_es_titulo = self._contexto_titulo_mismo_nivel()
         dlg = AgregarTituloDialog(
             self.pid, self.usuario,
             contexto_item=ctx_item,
@@ -7749,6 +8643,7 @@ class ProyectoView(QWidget):
             conn.close()
 
     def _on_partidas_agregadas(self):
+        self._quitar_orden_vista()
         self._igualar_codigos()
         self.recargar_partidas()
         ancla = self._ancla_insercion
@@ -7800,9 +8695,14 @@ class ProyectoView(QWidget):
             if self._partida_actual_id == part_id:
                 self.cargar_acu(part_id)
 
-    def _duplicar_partida(self, part_id: int):
+    def _duplicar_partida(self, part_id: int, vincular: bool = False):
+        """Copia la partida debajo de la original. «Duplicar» a secas da una
+        copia SUELTA aunque la original tenga ACU vinculado: se duplica casi
+        siempre para cambiarle algo. «Duplicar con ACU vinculado» (issue #45)
+        la mete en el grupo de la original, que se crea si hace falta."""
         if not self._require_editable(N_("duplicar partidas")):
             return
+        self._quitar_orden_vista()
         conn = get_db()
         orig = conn.execute("SELECT * FROM partidas WHERE id=?", (part_id,)).fetchone()
         if not orig:
@@ -7823,9 +8723,9 @@ class ProyectoView(QWidget):
         for ai in conn.execute("SELECT * FROM acu_items WHERE partida_id=?", (part_id,)).fetchall():
             conn.execute(
                 "INSERT INTO acu_items (partida_id, recurso_id, cuadrilla, cantidad, precio, orden,"
-                " sub_partida_id) VALUES (?,?,?,?,?,?,?)",
+                " sub_partida_id, desperdicio) VALUES (?,?,?,?,?,?,?,?)",
                 (new_id, ai['recurso_id'], ai['cuadrilla'], ai['cantidad'], ai['precio'],
-                 ai['orden'], ai['sub_partida_id'])
+                 ai['orden'], ai['sub_partida_id'], ai['desperdicio'] or 0)
             )
         conn.commit()
         conn.close()
@@ -7862,6 +8762,14 @@ class ProyectoView(QWidget):
         from views.partida_form_dialog import PartidaFormDialog
         dlg = PartidaFormDialog(self.pid, new_id, self.usuario, parent=self)
         if dlg.exec():
+            if vincular:
+                from core.acu_vinculo import vincular as _vincular
+                conn = get_db()
+                try:
+                    _vincular(conn, [new_id], part_id)
+                    conn.commit()
+                finally:
+                    conn.close()
             self.recargar_partidas()
             self.cargar_acu(new_id)
         else:
@@ -7870,6 +8778,7 @@ class ProyectoView(QWidget):
     def _descartar_duplicado(self, new_id: int, orig_id: int):
         """Borra la copia recién insertada (sus `acu_items` caen en cascada),
         cierra el hueco en la numeración y vuelve a la partida original."""
+        self._quitar_orden_vista()
         conn = get_db()
         conn.execute("DELETE FROM partidas WHERE id=?", (new_id,))
         conn.commit()
@@ -7905,11 +8814,32 @@ class ProyectoView(QWidget):
 
     def _cortar_partidas_seleccionadas(self):
         """Ctrl+X — copia las partidas seleccionadas al portapapeles y las elimina."""
+        self._quitar_orden_vista()
         items = self.tree.selectedItems()
         if not items:
             return
+        if not self._require_editable(N_("eliminar partidas")):
+            return
         self._copiar_partidas_seleccionadas()
-        self._supr_partida_seleccionada()
+        # Se borra lo MISMO que se copió: un título seleccionado se lleva su
+        # subárbol. Antes se borraba solo la fila del título, sus partidas
+        # subían de nivel y al pegar quedaban repetidas (issue #69).
+        ids, vistos = [], set()
+
+        def _con_hijos(nodo):
+            pid = nodo.data(0, Qt.UserRole)
+            if pid and pid not in vistos:
+                vistos.add(pid)
+                ids.append((pid, nodo.text(1)))
+            for i in range(nodo.childCount()):
+                _con_hijos(nodo.child(i))
+
+        for it in self._seleccion_nivel():
+            _con_hijos(it)
+        if len(ids) == 1:
+            self._eliminar_partida(*ids[0])
+        elif ids:
+            self._eliminar_partidas_multiple(ids)
 
     def _focus_buscar(self):
         """Ctrl+F — enfoca el buscador del topbar y selecciona su texto."""
@@ -8097,6 +9027,7 @@ class ProyectoView(QWidget):
         """Elimina varias partidas a la vez tras confirmar."""
         if not self._require_editable(N_("eliminar partidas")):
             return
+        self._quitar_orden_vista()
         n = len(ids)
         msg = QMessageBox(self)
         msg.setWindowTitle(tr("Eliminar partidas"))
@@ -8124,6 +9055,7 @@ class ProyectoView(QWidget):
     def _eliminar_partida(self, part_id: int, desc: str):
         if not self._require_editable(N_("eliminar partidas")):
             return
+        self._quitar_orden_vista()
         msg = QMessageBox(self)
         msg.setWindowTitle(tr("Eliminar partida"))
         msg.setText(tr("¿Eliminar «{desc}»?").format(desc=desc))
@@ -8246,6 +9178,11 @@ class ProyectoView(QWidget):
         mods = QApplication.keyboardModifiers()
         if mods & (Qt.ControlModifier | Qt.ShiftModifier):
             return  # multi-selección, no editar
+        if col == _COL_DESP_ACU:
+            if self._desp_editable_fila(row):
+                idx = self.tbl_acu.model().index(row, col)
+                QTimer.singleShot(0, lambda: self.tbl_acu.edit(idx))
+            return
         if col not in (3, 4, 5):
             return
         if not hasattr(self, '_acu_row_ids') or row >= len(self._acu_row_ids):
@@ -8303,10 +9240,11 @@ class ProyectoView(QWidget):
             for c, v in enumerate((
                     '', f"        {tipo} · {h['descripcion'] or ''}", h['unidad'] or '',
                     self._texto_cuadrilla(tipo, h['unidad'], h['cuadrilla'] or 0),
-                    fmt_doc(h['cantidad'] or 0, get_decimales_cant_acu(tipo),
+                    fmt_doc(h['cantidad_neta'] or 0, get_decimales_cant_acu(tipo),
                             moneda=self._moneda, miles=False),
                     fmt_doc(h['precio'] or 0, dec, moneda=self._moneda, miles=False),
                     fmt(h['parcial'] or 0, self._moneda, dec),
+                    self._texto_desperdicio(h['desperdicio']),
                     (h['indice_inei'] or ''))):
                 cell = QTableWidgetItem(v)
                 cell.setFlags(Qt.ItemIsEnabled)
@@ -8344,7 +9282,7 @@ class ProyectoView(QWidget):
         if index.row() in self._acu_subs and col != 4:
             self._abrir_subpartida(self._acu_subs[index.row()])
             return
-        if col not in (3, 4, 5):
+        if col not in (3, 4, 5, _COL_DESP_ACU):
             return
         row = index.row()
         if row >= len(self._acu_row_ids):
@@ -8395,6 +9333,17 @@ class ProyectoView(QWidget):
                 conn.execute("UPDATE acu_items SET cuadrilla=? WHERE id=?", (valor, acu_id))
         elif col == 4:  # cantidad
             conn.execute("UPDATE acu_items SET cantidad=? WHERE id=?", (valor, acu_id))
+        elif col == _COL_DESP_ACU:     # % de desperdicio (issue #59)
+            from core.partidas_ops import fijar_desperdicio
+            try:
+                fijar_desperdicio(conn, acu_id, valor)
+            except ValueError:
+                conn.close()
+                QMessageBox.warning(self, tr("Desperdicio"), tr(
+                    "El desperdicio va de 0 a 100 % y solo en materiales y "
+                    "subcontratos."))
+                self.cargar_acu(part_id)
+                return
         elif col == 5:  # precio — actualiza todo el recurso en el proyecto
             rid  = row_data['recurso_id']
             poid = row_data['proy_id']
@@ -8535,9 +9484,10 @@ class ProyectoView(QWidget):
         datos = dlg.datos()
         conn = get_db()
         conn.execute(
-            "UPDATE recursos SET descripcion=?, unidad=?, tipo=?, indice_inei=? WHERE id=?",
+            "UPDATE recursos SET descripcion=?, unidad=?, tipo=?, indice_inei=?, "
+            "proveedor=? WHERE id=?",
             (datos['descripcion'], datos['unidad'], datos['tipo'],
-             datos['indice_inei'], recurso_id)
+             datos['indice_inei'], datos['proveedor'], recurso_id)
         )
         conn.commit()
         conn.close()
@@ -8567,24 +9517,29 @@ class ProyectoView(QWidget):
             if sub:
                 self.recargar_partidas()
             return
+        # ACU vinculado (issue #45): el cambio llegó también a su grupo.
+        from core.acu_vinculo import companeras
         conn = get_db()
-        p = conn.execute(
-            "SELECT metrado, precio_unitario FROM partidas WHERE id=?", (part_id,)
-        ).fetchone()
-        tiene_acu = conn.execute("SELECT 1 FROM acu_items WHERE partida_id=? LIMIT 1",
-                                 (part_id,)).fetchone() is not None
+        ids = [part_id] + [c['id'] for c in companeras(conn, part_id)
+                           if c['id'] in self._id_to_item]
+        dec = get_decimales_ppto()
+        for pid_ in ids:
+            p = conn.execute(
+                "SELECT metrado, precio_unitario FROM partidas WHERE id=?", (pid_,)
+            ).fetchone()
+            if not p:
+                continue
+            tiene_acu = conn.execute("SELECT 1 FROM acu_items WHERE partida_id=? LIMIT 1",
+                                     (pid_,)).fetchone() is not None
+            tw      = self._id_to_item[pid_]
+            pu      = p['precio_unitario'] or 0
+            met     = p['metrado'] or 0
+            parcial = parcial_wysiwyg(met, pu, dec)
+            tw.setText(4, fmt_doc(pu, dec, moneda=self._moneda))
+            self._marcar_precio(tw, pu, tiene_acu)
+            tw.setText(5, fmt(parcial, self._moneda, dec))
+            tw.setData(5, Qt.UserRole, float(parcial))
         conn.close()
-        if not p:
-            return
-        tw      = self._id_to_item[part_id]
-        pu      = p['precio_unitario'] or 0
-        met     = p['metrado'] or 0
-        dec     = get_decimales_ppto()
-        parcial = parcial_wysiwyg(met, pu, dec)
-        tw.setText(4, fmt_doc(pu, dec, moneda=self._moneda))
-        self._marcar_precio(tw, pu, tiene_acu)
-        tw.setText(5, fmt(parcial, self._moneda, dec))
-        tw.setData(5, Qt.UserRole, float(parcial))
         # Recalcular totales de los títulos padres
         self._calcular_totales_titulos(self.tree.invisibleRootItem())
 
@@ -8599,7 +9554,8 @@ class ProyectoView(QWidget):
             acu_id = self._acu_row_ids[r]
             row = conn.execute(
                 "SELECT recurso_id, cuadrilla, cantidad, COALESCE(precio,0) as precio,"
-                " sub_partida_id FROM acu_items WHERE id=?", (acu_id,)
+                " sub_partida_id, COALESCE(desperdicio,0) AS desperdicio"
+                " FROM acu_items WHERE id=?", (acu_id,)
             ).fetchone()
             if row:
                 items.append(dict(row))
@@ -8660,9 +9616,10 @@ class ProyectoView(QWidget):
             if precio_ins is None:
                 precio_ins = it['precio']
             conn.execute(
-                "INSERT INTO acu_items (partida_id, recurso_id, cuadrilla, cantidad, precio) "
-                "VALUES (?,?,?,?,?)",
-                (self._partida_actual_id, it['recurso_id'], cuad, cant, precio_ins)
+                "INSERT INTO acu_items (partida_id, recurso_id, cuadrilla, cantidad, precio,"
+                " desperdicio) VALUES (?,?,?,?,?,?)",
+                (self._partida_actual_id, it['recurso_id'], cuad, cant, precio_ins,
+                 it.get('desperdicio') or 0)
             )
         _recalcular_pu(conn, self._partida_actual_id)
         conn.commit()
@@ -8825,6 +9782,196 @@ class ProyectoView(QWidget):
             self.actualizar_total()
             self.cargar_insumos()
 
+    def _asignar_acu_biblioteca_actual(self):
+        """Botón de la sección ACU: la partida que se está viendo."""
+        if self._partida_actual_id is None:
+            QMessageBox.information(self, tr("ACU"), tr("Seleccione una partida primero."))
+            return
+        self._asignar_acu_biblioteca([self._partida_actual_id])
+
+    def _asignar_acu_biblioteca(self, ids=None):
+        """Clic derecho del árbol: las partidas seleccionadas (un título trae
+        todas las suyas) reciben el ACU de la biblioteca que se elija, sin
+        cambiar su nombre. Ctrl+Z lo deshace de una vez."""
+        if not self._require_editable(N_("asignar un ACU")):
+            return
+        if not ids:
+            ids = self._pids_imprimibles(self.tree.selectedItems())
+        if not ids:
+            QMessageBox.information(self, tr("Asignar ACU de la biblioteca"), tr(
+                "Selecciona partidas o un título en el árbol."))
+            return
+        from views.agregar_partida_dialog import AsignarAcuDialog
+        dlg = AsignarAcuDialog(self.pid, ids, parent=self)
+        if not dlg.exec() or not dlg.resultado:
+            return
+        n = len(dlg.resultado['asignadas'])
+        self.recargar_partidas()
+        self.actualizar_total()
+        if self._partida_actual_id in dlg.resultado['asignadas']:
+            self.cargar_acu(self._partida_actual_id)
+        if self.tabs.currentIndex() == 1:
+            self.cargar_insumos(self._ins_estado)
+        msg = tr("ACU «{cu}» asignado a {n} partida(s) — Ctrl+Z lo deshace.").format(
+            cu=dlg.resultado['cu'], n=n)
+        win = self.window()
+        if hasattr(win, 'statusBar') and win.statusBar():
+            win.statusBar().showMessage(msg, 6000)
+
+    # ── ACU vinculado (issue #45) ────────────────────────────────────────────
+
+    def _refrescar_vinculo_acu(self, part_id):
+        """Chip «Vinculado con N partidas» de la barra del ACU."""
+        from core.acu_vinculo import companeras
+        conn = get_db()
+        try:
+            otras = companeras(conn, part_id) if part_id else []
+        finally:
+            conn.close()
+        self._acu_companeras = otras
+        if not otras:
+            self._btn_acu_vinculo.hide()
+            return
+        self._btn_acu_vinculo.setText(
+            tr("Vinculado con 1 partida") if len(otras) == 1
+            else tr("Vinculado con {n} partidas").format(n=len(otras)))
+        lineas = [f"{o['item']}  {o['descripcion']}" for o in otras[:15]]
+        if len(otras) > 15:
+            lineas.append("…")
+        self._btn_acu_vinculo.setToolTip(
+            tr("Este ACU es compartido: lo que cambies en insumos o rendimiento"
+               " se aplica también a:") + "\n" + "\n".join(lineas))
+        self._btn_acu_vinculo.show()
+
+    def _menu_acu_vinculo(self):
+        otras = getattr(self, '_acu_companeras', None) or []
+        if self._partida_actual_id is None or not otras:
+            return
+        menu = QMenu(self)
+        cab = menu.addAction(tr("Comparten este ACU:"))
+        cab.setEnabled(False)
+        for o in otras:
+            nodo = self._id_to_item.get(o['id'])
+            a = menu.addAction(f"{o['item']}  {o['descripcion']}"[:90],
+                               lambda n=nodo: self._ir_a_nodo(n))
+            a.setEnabled(nodo is not None)
+        menu.addSeparator()
+        pid = self._partida_actual_id
+        menu.addAction(tr("Desvincular esta partida"),
+                       lambda: self._desvincular_acu([pid]))
+        menu.exec(self._btn_acu_vinculo.mapToGlobal(
+            self._btn_acu_vinculo.rect().bottomLeft()))
+
+    def _ir_a_nodo(self, nodo):
+        if nodo is not None:
+            self.tree.setCurrentItem(nodo)
+            self._ir_a_seleccion()
+
+    def _hay_vinculadas(self, ids) -> bool:
+        if not ids:
+            return False
+        conn = get_db()
+        try:
+            return bool(conn.execute(
+                "SELECT 1 FROM partidas WHERE id IN ({}) AND acu_vinculo IS NOT NULL"
+                " LIMIT 1".format(','.join('?' * len(ids))), list(ids)).fetchone())
+        except sqlite3.OperationalError:
+            return False
+        finally:
+            conn.close()
+
+    def _vincular_acu(self, ids=None):
+        """Clic derecho con varias partidas: comparten desde ahora el ACU de
+        la que se elija (por defecto, la que está abierta en el panel)."""
+        if not self._require_editable(N_("vincular un ACU")):
+            return
+        if not ids:
+            ids = self._pids_imprimibles(self.tree.selectedItems())
+        if len(ids) < 2:
+            QMessageBox.information(self, tr("Vincular ACU"), tr(
+                "Selecciona al menos dos partidas en el árbol."))
+            return
+        conn = get_db()
+        try:
+            filas = {r['id']: r for r in conn.execute(
+                "SELECT id, item, descripcion, unidad FROM partidas WHERE id IN ({})"
+                .format(','.join('?' * len(ids))), list(ids))}
+        finally:
+            conn.close()
+        ids = [i for i in ids if i in filas]
+        etiquetas = [f"{filas[i]['item']}  {filas[i]['descripcion']}"[:100] for i in ids]
+        actual = ids.index(self._partida_actual_id) \
+            if self._partida_actual_id in ids else 0
+        from PySide6.QtWidgets import QInputDialog
+        elegida, ok = QInputDialog.getItem(
+            self, tr("Vincular ACU"),
+            tr("{n} partidas compartirán el mismo ACU (insumos y rendimiento):"
+               " lo que cambies en una se aplicará a todas. Su descripción y su"
+               " metrado no cambian.\n\n¿Qué ACU manda?").format(n=len(ids)),
+            etiquetas, actual, False)
+        if not ok:
+            return
+        maestra = ids[etiquetas.index(elegida)]
+        und = (filas[maestra]['unidad'] or '').strip().lower()
+        distintas = [i for i in ids
+                     if (filas[i]['unidad'] or '').strip().lower() != und]
+        if distintas:
+            lista = "\n".join(f"{filas[i]['item']}  ({filas[i]['unidad'] or '—'})"
+                              for i in distintas[:10])
+            r = QMessageBox.question(
+                self, tr("Vincular ACU"),
+                tr("Estas partidas no tienen la misma unidad que la que manda"
+                   " ({und}):\n\n{lista}\n\nUn mismo ACU con otra unidad suele"
+                   " ser un error. ¿Vincular de todas formas?").format(
+                       und=filas[maestra]['unidad'] or '—', lista=lista),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+        from core.acu_vinculo import vincular
+        conn = get_db()
+        try:
+            res = vincular(conn, ids, maestra)
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            QMessageBox.critical(self, tr("Vincular ACU"),
+                                 tr("No se pudo guardar:\n{e}").format(e=e))
+            return
+        finally:
+            conn.close()
+        self._tras_cambio_vinculo()
+        msg = tr("{n} partida(s) comparten ahora el ACU de {item} — Ctrl+Z lo deshace.").format(
+            n=len(res['vinculadas']) + 1, item=filas[maestra]['item'])
+        win = self.window()
+        if hasattr(win, 'statusBar') and win.statusBar():
+            win.statusBar().showMessage(msg, 6000)
+
+    def _desvincular_acu(self, ids):
+        """Las partidas conservan el ACU que tienen y se editan solas."""
+        if not self._require_editable(N_("desvincular un ACU")):
+            return
+        from core.acu_vinculo import desvincular
+        conn = get_db()
+        try:
+            n = desvincular(conn, ids)
+            conn.commit()
+        finally:
+            conn.close()
+        self._tras_cambio_vinculo()
+        win = self.window()
+        if n and hasattr(win, 'statusBar') and win.statusBar():
+            win.statusBar().showMessage(
+                tr("{n} partida(s) desvinculada(s): su ACU ya no se comparte.").format(n=n),
+                6000)
+
+    def _tras_cambio_vinculo(self):
+        self.recargar_partidas()
+        self.actualizar_total()
+        if self._partida_actual_id is not None:
+            self.cargar_acu(self._partida_actual_id)
+        if self.tabs.currentIndex() == 1:
+            self.cargar_insumos(self._ins_estado)
+
     def _guardar_en_biblioteca(self):
         if self._partida_actual_id is None:
             QMessageBox.information(self, tr("Biblioteca"), tr("Seleccione una partida primero."))
@@ -8871,7 +10018,7 @@ class ProyectoView(QWidget):
         # Reemplazar ACU items en biblioteca (con precio efectivo del proyecto)
         conn.execute("DELETE FROM biblioteca_acu_items WHERE cu_id=?", (cu_id,))
         acu_items = conn.execute(
-            "SELECT a.recurso_id, a.cuadrilla, a.cantidad, "
+            "SELECT a.recurso_id, a.cuadrilla, a.cantidad, a.desperdicio, "
             "       COALESCE(a.precio, r.precio) AS precio, a.sub_partida_id "
             "FROM acu_items a JOIN recursos r ON r.id = a.recurso_id "
             "WHERE a.partida_id=?", (self._partida_actual_id,)
@@ -8882,9 +10029,10 @@ class ProyectoView(QWidget):
             rid_bib = (recurso_equivalente(conn, it['sub_partida_id'])
                        if it['sub_partida_id'] else it['recurso_id'])
             conn.execute(
-                "INSERT INTO biblioteca_acu_items (cu_id, recurso_id, cuadrilla, cantidad, precio) "
-                "VALUES (?,?,?,?,?)",
-                (cu_id, rid_bib, it['cuadrilla'], it['cantidad'], it['precio'])
+                "INSERT INTO biblioteca_acu_items (cu_id, recurso_id, cuadrilla, cantidad, precio,"
+                " desperdicio) VALUES (?,?,?,?,?,?)",
+                (cu_id, rid_bib, it['cuadrilla'], it['cantidad'], it['precio'],
+                 it['desperdicio'] or 0)
             )
         conn.commit()
         conn.close()
@@ -10314,6 +11462,7 @@ class ProyectoView(QWidget):
         (reutiliza el pegado del clipboard: respeta la selección/subpresupuesto)."""
         if not self._require_editable(N_("insertar plantilla")):
             return
+        self._quitar_orden_vista()
         from PySide6.QtWidgets import (QDialog, QVBoxLayout, QListWidget,
             QListWidgetItem, QHBoxLayout, QPushButton, QLabel, QLineEdit,
             QMessageBox)
@@ -10787,6 +11936,7 @@ class ProyectoView(QWidget):
             _a(mas, c)
         a_sub = _a(mas, 'insumos_sub')
         _a(mas, 'presupuesto_cerrado')
+        _a(mas, 'presupuesto_formula')
         menu.addSeparator()
         _a(menu, 'completo')
         compl = menu.addMenu(tr("Complementos"))
@@ -11774,8 +12924,57 @@ class ProyectoView(QWidget):
         _a(tr("Duplicar"), self._duplicar_actual, "Ctrl+D")
         _a(tr("Eliminar"), self._eliminar_seleccion_arbol, tr("Supr"))
         menu.addSeparator()
+        _a(tr("Multiplicar metrado por un factor…"), self._multiplicar_metrado)
+        _a(tr("Ajustar a un importe…"), lambda: self._ajustar_importe())
+        _a(tr("Purgar sub-partidas no usadas…"), self._purgar_subpartidas)
+        menu.addSeparator()
         _a(tr("Datos del proyecto") + "…", self._editar_proyecto)
         return menu
+
+    def _purgar_subpartidas(self):
+        """«Purgar análisis no usados» de PowerCost. Aquí cada partida lleva
+        su ACU, así que lo único que puede sobrar son sub-partidas que ningún
+        ACU usa (`subpartidas.no_usadas`). Muestra la lista y pide
+        confirmación; las que están en uso no se tocan nunca."""
+        if not self._require_editable(N_("purgar sub-partidas")):
+            return
+        from core import subpartidas as _sp
+        conn = get_db()
+        try:
+            sueltas = _sp.no_usadas(conn, self.pid)
+        finally:
+            conn.close()
+        titulo = tr("Purgar sub-partidas no usadas")
+        if not sueltas:
+            QMessageBox.information(self, titulo, tr(
+                "No hay sub-partidas sin usar: todas entran en algún análisis."))
+            return
+        lista = '\n'.join(f"• {f['item']}  {(f['descripcion'] or '')[:60]}"
+                          for f in sueltas[:15])
+        if len(sueltas) > 15:
+            lista += '\n' + tr("… y {n} más").format(n=len(sueltas) - 15)
+        texto = tr("Estas {n} sub-partidas no se usan en ningún análisis del"
+                   " proyecto:\n\n{lista}\n\n¿Eliminarlas? Ctrl+Z lo deshace.").format(
+            n=len(sueltas), lista=lista)
+        if QMessageBox.question(self, titulo, texto,
+                                QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes:
+            return
+        conn = get_db()
+        try:
+            borradas = _sp.purgar(conn, self.pid, [f['id'] for f in sueltas])
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            QMessageBox.critical(self, titulo,
+                                 tr("No se pudo guardar:\n{e}").format(e=e))
+            return
+        finally:
+            conn.close()
+        win = self.window()
+        if hasattr(win, 'statusBar') and win.statusBar():
+            win.statusBar().showMessage(tr("Sub-partidas eliminadas: {n}.").format(
+                n=len(borradas)), 5000)
 
     def _eliminar_seleccion_arbol(self):
         ids = [(it.data(0, Qt.UserRole), it.text(1))
@@ -11878,7 +13077,7 @@ class ProyectoView(QWidget):
         """QMenu del botón "?" del topbar. Reúne ayuda, info del producto y
         acciones de licencia/actualización."""
         from PySide6.QtWidgets import QMenu
-        from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+        from PySide6.QtGui import QAction, QDesktopServices
         from PySide6.QtCore import QUrl
         menu = QMenu(self)
 
@@ -11886,8 +13085,10 @@ class ProyectoView(QWidget):
         a_manual.triggered.connect(self._ayuda_manual)
         menu.addAction(a_manual)
 
-        a_atajos = QAction(tr("Atajos de teclado…"), self)
-        a_atajos.setShortcut(QKeySequence("F1"))
+        # F1 ya es un QShortcut de la ventana (`_mostrar_atajos`): si la
+        # acción también lo registrara, Qt lo vería ambiguo y no abriría
+        # ninguno. La tecla solo se rotula.
+        a_atajos = QAction(tr("Atajos de teclado…") + "\tF1", self)
         a_atajos.triggered.connect(self._mostrar_atajos)
         menu.addAction(a_atajos)
 
@@ -12360,12 +13561,14 @@ class ProyectoView(QWidget):
         finally:
             # El proyecto intermedio era solo el vehículo para el archivo.
             if nuevo_pid is not None:
+                c = get_db()
                 try:
-                    c = get_db()
                     c.execute("DELETE FROM proyectos WHERE id=?", (nuevo_pid,))
-                    c.commit(); c.close()
+                    c.commit()
                 except Exception:
-                    pass
+                    c.rollback()
+                finally:
+                    c.close()   # sin cerrar, la transacción a medias bloquea la base
         if not n_part:
             return
         resp = QMessageBox.question(
@@ -12760,7 +13963,19 @@ class _DonutChart(QWidget):
         if self._moneda is not None:
             f_tot = QFont(f_ley); f_tot.setBold(True)
             w_tot = QFontMetrics(f_tot).horizontalAdvance(tr("Total")) + 8
-        return max(160, 28 + w_tot + w_cols + 10)
+        # Y que con el cuerpo menor cada entrada quepa en UNA línea: medido
+        # solo por la fila Total, en el ancho mínimo las cuatro entradas
+        # partían el monto a una segunda línea aunque la letra ya estuviera
+        # en 6.5 pt (issue #47). Las etiquetas son los cuatro tipos: el
+        # mínimo crece unos pocos píxeles, no con el nombre de un proyecto.
+        f_min = QFont(); f_min.setPointSizeF(self._PT_LEYENDA[-1])
+        fm_min = QFontMetrics(f_min)
+        a_min, p_min = self._columnas_leyenda(fm_min, self._PT_LEYENDA[-1])
+        w_cols_min = p_min + ((a_min + self._GAP) if a_min else 0)
+        w_lbl_min = max([fm_min.horizontalAdvance(l)
+                         for l, _m, _p in self._leyenda_textos()] or [0])
+        una_linea = 28 + w_lbl_min + 8 + w_cols_min + 10
+        return max(160, 28 + w_tot + w_cols + 10, una_linea)
 
     # Cuerpos de la leyenda, de mayor a menor: se usa el primero con el que
     # cada entrada cabe en UNA línea (issue #47). Solo si ni el menor alcanza
@@ -14105,14 +15320,14 @@ class _ChatACU(QWidget):
         hl_hdr.addWidget(btn_limpiar)
 
         # Botón "minimizar" — devuelve el chat a estado plegado (Tuxia bubble)
-        self.btn_minimizar = QPushButton("⨉")
+        self.btn_minimizar = QPushButton("×")
         self.btn_minimizar.setFixedHeight(20)
         self.btn_minimizar.setFixedWidth(28)
         self.btn_minimizar.setCursor(Qt.PointingHandCursor)
         self.btn_minimizar.setStyleSheet(
             f"QPushButton {{ background:transparent; color:{self._TERM_DIM};"
             f" border:none; border-radius:10px;"
-            f" font-size:13px; padding:0; font-weight:700;"
+            f" font-size:17px; padding:0; font-weight:700;"
             f" font-family:{self._FONT_MONO}; }}"
             f"QPushButton:hover {{ color:#FFFFFF;"
             f" background:{self._TERM_ERR}; }}"
@@ -15089,12 +16304,12 @@ class _TuxiaSpeechBubble(QFrame):
         )
         hl_top.addWidget(self.lbl_titulo)
         hl_top.addStretch()
-        self.btn_x = QPushButton("✕")
+        self.btn_x = QPushButton("×")
         self.btn_x.setFixedSize(18, 18)
         self.btn_x.setCursor(Qt.PointingHandCursor)
         self.btn_x.setStyleSheet(
             "QPushButton { background:transparent; color:#94A3B8;"
-            " border:none; font-size:13px; }"
+            " border:none; font-size:17px; }"
             "QPushButton:hover { color:#475569; }"
         )
         self.btn_x.clicked.connect(self.cerrado.emit)

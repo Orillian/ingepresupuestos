@@ -42,29 +42,34 @@ def exportar_recursos_json(filepath: str,
         if filtro_ids:
             placeholders = ','.join('?' * len(filtro_ids))
             rows = conn.execute(
-                f"SELECT codigo, descripcion, tipo, unidad, precio, indice_inei "
-                f"FROM recursos WHERE id IN ({placeholders}) "
+                f"SELECT codigo, descripcion, tipo, unidad, precio, indice_inei, "
+                f"proveedor FROM recursos WHERE id IN ({placeholders}) "
                 f"ORDER BY tipo, codigo",
                 filtro_ids
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT codigo, descripcion, tipo, unidad, precio, indice_inei "
-                "FROM recursos ORDER BY tipo, codigo"
+                "SELECT codigo, descripcion, tipo, unidad, precio, indice_inei, "
+                "proveedor FROM recursos ORDER BY tipo, codigo"
             ).fetchall()
     finally:
         conn.close()
 
     items = []
     for r in rows:
-        items.append({
+        item = {
             'codigo':      r['codigo'] or '',
             'descripcion': r['descripcion'] or '',
             'tipo':        r['tipo'] or 'MAT',
             'unidad':      r['unidad'] or '',
             'precio':      float(r['precio'] or 0),
             'indice_inei': r['indice_inei'] or '',
-        })
+        }
+        # Solo si tiene (issue #60): el archivo de quien no usa proveedores
+        # sale igual que antes.
+        if (r['proveedor'] or '').strip():
+            item['proveedor'] = r['proveedor'].strip()
+        items.append(item)
 
     payload = {
         'version':      1,
@@ -117,7 +122,13 @@ def importar_recursos_json(filepath: str,
                 tipo = 'MAT'
             unidad = str(r.get('unidad') or '')
             precio = float(r.get('precio') or 0)
-            inei = str(r.get('indice_inei') or '').zfill(2)[:2] if r.get('indice_inei') else ''
+            from core.indices_inei import codigo_iu
+            inei = codigo_iu(r.get('indice_inei')) if r.get('indice_inei') else ''
+
+            # Proveedor (issue #60): un JSON viejo no trae la clave y entonces
+            # NO se toca el que ya tenga el insumo.
+            trae_prov = 'proveedor' in r
+            proveedor = str(r.get('proveedor') or '').strip()
 
             existente = None
             if codigo:
@@ -134,12 +145,15 @@ def importar_recursos_json(filepath: str,
                     "precio=?, indice_inei=? WHERE id=?",
                     (desc, tipo, unidad, precio, inei, existente['id'])
                 )
+                if trae_prov:
+                    conn.execute("UPDATE recursos SET proveedor=? WHERE id=?",
+                                 (proveedor, existente['id']))
                 n_actualizados += 1
             else:
                 conn.execute(
                     "INSERT INTO recursos (codigo, descripcion, tipo, unidad, "
-                    "precio, indice_inei) VALUES (?,?,?,?,?,?)",
-                    (codigo, desc, tipo, unidad, precio, inei)
+                    "precio, indice_inei, proveedor) VALUES (?,?,?,?,?,?,?)",
+                    (codigo, desc, tipo, unidad, precio, inei, proveedor)
                 )
                 n_creados += 1
         conn.commit()
@@ -187,7 +201,7 @@ def exportar_biblioteca_json(filepath: str,
         items = []
         for cu in cu_rows:
             acu_rows = conn.execute(
-                """SELECT i.cuadrilla, i.cantidad, i.precio AS bib_precio,
+                """SELECT i.cuadrilla, i.cantidad, i.precio AS bib_precio, i.desperdicio,
                           r.codigo, r.descripcion, r.tipo, r.unidad, r.precio,
                           r.indice_inei
                    FROM biblioteca_acu_items i
@@ -211,6 +225,9 @@ def exportar_biblioteca_json(filepath: str,
                     'precio':               (float(a['bib_precio'])
                                              if a['bib_precio'] is not None else None),
                 })
+                if a['desperdicio']:
+                    # Solo si lo hay (issue #59): sin él el JSON es el de siempre.
+                    acu_items[-1]['desperdicio'] = float(a['desperdicio'])
             items.append({
                 'descripcion':       cu['descripcion'] or '',
                 'unidad':            cu['unidad'] or '',
@@ -355,12 +372,13 @@ def importar_biblioteca_json(filepath: str,
                     precio = ai.get('recurso_precio')
                 conn.execute(
                     "INSERT INTO biblioteca_acu_items "
-                    "(cu_id, recurso_id, cuadrilla, cantidad, precio) "
-                    "VALUES (?,?,?,?,?)",
+                    "(cu_id, recurso_id, cuadrilla, cantidad, precio, desperdicio) "
+                    "VALUES (?,?,?,?,?,?)",
                     (cu_id, rec_id,
                      float(ai.get('cuadrilla') or 0),
                      float(ai.get('cantidad') or 0),
-                     float(precio) if precio not in (None, '') else None)
+                     float(precio) if precio not in (None, '') else None,
+                     float(ai.get('desperdicio') or 0))
                 )
 
         conn.commit()

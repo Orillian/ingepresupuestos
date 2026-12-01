@@ -198,7 +198,7 @@ class CronogramaView(QWidget):
         self._lbl_plazo.setToolTip(_tip_plazo)
         bar_hl.addWidget(self._lbl_plazo)
         if self._on_editar is not None:
-            btn_edit_plazo = QPushButton(tr("✏ Editar plazo"))
+            btn_edit_plazo = QPushButton(tr("Editar plazo"))
             btn_edit_plazo.setCursor(Qt.PointingHandCursor)
             btn_edit_plazo.setToolTip(_tip_plazo)
             btn_edit_plazo.setStyleSheet(
@@ -522,7 +522,7 @@ class CronogramaView(QWidget):
         elif pre <= plazo:
             cuerpo = (extra + tr("\n\nDuración programada: {post} días\n"
                                 "Plazo del proyecto: {plazo} días\n"
-                                "✔ Encaja dentro del plazo (no se ajustó).").format(post=post, plazo=plazo))
+                                "✓ Encaja dentro del plazo (no se ajustó).").format(post=post, plazo=plazo))
         else:
             pct = round((1 - factor) * 100, 1)
             cuerpo = (extra + tr("\n\nLa ruta crítica original ocupaba {pre} días, "
@@ -1707,7 +1707,7 @@ class GanttWidget(QWidget):
         tb_hl.addWidget(self._lbl_zoom)
 
         # Botón "Ajustar" — calcula DAY_W para que el proyecto entero quepa
-        btn_fit = QPushButton(tr("⤢ Ajustar"))
+        btn_fit = QPushButton(tr("Ajustar"))
         btn_fit.setFixedHeight(22)
         btn_fit.setCursor(Qt.PointingHandCursor)
         _set_tt(btn_fit, tr("Calcular zoom para que el proyecto completo entre en pantalla"))
@@ -2817,7 +2817,7 @@ class GanttWidget(QWidget):
         act_col = menu.addAction(tr("🎨 Color de barra…") + marca)
         act_col.triggered.connect(lambda: self._elegir_color_barra(pid))
         if cur_color:
-            act_clr = menu.addAction(tr("✕ Quitar color personalizado"))
+            act_clr = menu.addAction(tr("× Quitar color personalizado"))
             act_clr.triggered.connect(lambda: self._set_color_barra(pid, ''))
         menu.exec(global_pos)
 
@@ -3256,7 +3256,8 @@ class GanttWidget(QWidget):
         printer.setPageMargins(QMarginsF(10, 10, 10, 10), QPageLayout.Millimeter)
 
         painter = QPainter(printer)
-        painter.setFont(QFont('Inter', 10))   # font base — Inter consistente
+        from core.pdf_reports import sin_alternativas
+        painter.setFont(sin_alternativas(QFont('Inter', 10)))   # font base — Inter consistente
         try:
             # Pasamos pie_offset/pie_total como attrs temporales — leídos por
             # `_render_gantt_a_painter` para el footer continuo del Reporte
@@ -5887,7 +5888,7 @@ class GanttWidget(QWidget):
                                         lag=0, pct=0, tgt_pct=0)
             )
         menu.addSeparator()
-        act_del = menu.addAction(tr("✕ Eliminar dependencia"))
+        act_del = menu.addAction(tr("× Eliminar dependencia"))
         act_del.triggered.connect(lambda: self._remove_dep(source_pid, target_pid))
         menu.exec(global_pos)
 
@@ -9368,6 +9369,11 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
         pintar con `traducir=False` (los reportes salen en español) y luego
         la restauran (ver `_escena_en_espanol`)."""
         _t = tr if traducir else (lambda s: s)
+        # La escena se dibuja tal cual en el PDF (`scene.render`): sus textos
+        # llevan su propia fuente, no la del painter, así que cada una apaga
+        # las alternativas de Inter o el texto copiable del PDF sale con
+        # caracteres de uso privado («CURVA S  Avance…», «(%)»).
+        from core.pdf_reports import sin_alternativas
         self.scene.clear()
         data = self._last_data or {}
         n_periods = data.get('n_periods', 0)
@@ -9380,7 +9386,7 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
             txt = QGraphicsTextItem(_t(N_(
                 "Sin datos. Configura duraciones y precios para ver la curva."
             )))
-            f = QFont(); f.setPointSize(11); txt.setFont(f)
+            f = sin_alternativas(QFont()); f.setPointSize(11); txt.setFont(f)
             txt.setDefaultTextColor(QColor(SLATE_300))
             txt.setPos(40, 40)
             self.scene.addItem(txt)
@@ -9405,7 +9411,7 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
             line.setPen(QPen(QColor("#E8EAED"), 0.5, Qt.DashLine))
             self.scene.addItem(line)
             txt = QGraphicsTextItem(f"{y_pct}%")
-            f = QFont(); f.setPointSize(8); txt.setFont(f)
+            f = sin_alternativas(QFont()); f.setPointSize(8); txt.setFont(f)
             txt.setDefaultTextColor(QColor(SLATE_500))
             txt.setPos(margin_l - 32, y - 8)
             self.scene.addItem(txt)
@@ -9435,7 +9441,7 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
             if i % step == 0 or i == n_periods:
                 lbl = f"{_t(unidad)} {i}" if i > 0 else "0"
                 txt = QGraphicsTextItem(lbl)
-                f = QFont(); f.setPointSize(8); txt.setFont(f)
+                f = sin_alternativas(QFont()); f.setPointSize(8); txt.setFont(f)
                 txt.setDefaultTextColor(QColor(SLATE_500))
                 tw = txt.boundingRect().width()
                 txt.setPos(x - tw / 2, margin_t + plot_h + 8)
@@ -9500,7 +9506,7 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
             x = margin_l + plot_w * i / n_periods
             y = margin_t + plot_h * (1 - pct / 100)
             txt = QGraphicsTextItem(f"{pct:.0f}%")
-            f = QFont(); f.setPointSize(7); f.setBold(True); txt.setFont(f)
+            f = sin_alternativas(QFont()); f.setPointSize(7); f.setBold(True); txt.setFont(f)
             txt.setDefaultTextColor(QColor("#1E5DA8"))
             txt.setPos(x - 10, y - 18)
             txt.setZValue(4)
@@ -9518,14 +9524,14 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
 
         # Título
         ttl = QGraphicsTextItem(_t(N_("CURVA S — Avance financiero acumulado")))
-        f = QFont(); f.setPointSize(11); f.setBold(True); ttl.setFont(f)
+        f = sin_alternativas(QFont()); f.setPointSize(11); f.setBold(True); ttl.setFont(f)
         ttl.setDefaultTextColor(QColor(SLATE_700))
         ttl.setPos(margin_l, 6)
         self.scene.addItem(ttl)
 
         # Leyenda — solo entradas relevantes
         leg_y = H - 22
-        f = QFont(); f.setPointSize(8)
+        f = sin_alternativas(QFont()); f.setPointSize(8)
         cur_lx = margin_l
         if getattr(self, '_show_barras', True):
             sw = QGraphicsRectItem(cur_lx, leg_y, 10, 10)
@@ -9790,7 +9796,8 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         # Inter como font base del PDF — consistente cross-platform.
         # La fuente se registra en main.py via QFontDatabase al arranque.
-        painter.setFont(QFont('Inter', 10))
+        from core.pdf_reports import sin_alternativas
+        painter.setFont(sin_alternativas(QFont('Inter', 10)))
         try:
             dpi = writer.logicalDpiX()
             mm = lambda v: v * dpi / 25.4

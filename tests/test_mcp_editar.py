@@ -234,6 +234,10 @@ def test_dry_run_de_cada_escritura_no_deja_rastro(obra):
     pid = obra.pid
     rid = sql("SELECT id FROM recursos WHERE tipo='MAT' LIMIT 1")[0][0]
     obra.set_acu(i["x"], resources=[{"resource_id": rid, "quantity": 2}])
+    rid2 = sql("INSERT INTO recursos (descripcion, tipo, unidad, precio) SELECT"
+               " 'ZZ OTRO', tipo, unidad, 1 FROM recursos WHERE id=? RETURNING id",
+               rid)[0][0]
+    obra.create_subitem(pid, "SUELTA", "m3")
     llamadas = {
         "add_items": (pid, [{"title": True, "description": "Q"}]),
         "set_metrado": (i["x"], None, 9), "set_acu": (i["x"], 5),
@@ -247,7 +251,12 @@ def test_dry_run_de_cada_escritura_no_deja_rastro(obra):
         "set_specs": (pid, [{"item_id": i["x"], "text": "t"}]),
         "set_memoria": (pid, "t"),
         "set_overhead": (pid, [{"description": "g", "quantity": 1, "price": 2}], "GG"),
-        "set_valuation_progress": None}
+        "set_valuation_progress": None,
+        "replace_resource": (pid, rid, rid2),
+        "multiply_quantities": (pid, [i["x"]], 2),
+        "set_separator": (pid, [i["x"]], "double"),
+        "create_subitem": (pid, "NUEVA"), "purge_subitems": (pid,),
+        "create_requirement": None, "set_requirement_tdr": None}
     assert set(llamadas) == set(mcp_esquemas.SIMULABLES)
 
     def foto():
@@ -262,16 +271,21 @@ def test_dry_run_de_cada_escritura_no_deja_rastro(obra):
     antes = foto()
     obra.simular = True
     for nombre, a in llamadas.items():
-        if nombre == "set_valuation_progress":
+        if nombre in ("set_valuation_progress", "create_requirement",
+                      "set_requirement_tdr"):
             continue
         r = (obra.update_project(pid, client="x") if a is None
              else getattr(obra, nombre)(*a))
         assert r["dry_run"], nombre
         assert foto() == antes, nombre
     sql("UPDATE proyectos SET estado='ejecutado' WHERE id=?", pid)
+    sql("INSERT INTO requerimientos (id, proyecto_id, numero) VALUES (88,?,1)", pid)
     antes = foto()
     assert obra.set_valuation_progress(
         77, [{"item_id": i["x"], "quantity": 1}])["dry_run"]
+    assert obra.create_requirement(pid, "OTROS MATERIALES", lines=[
+        {"description": "d", "unit": "und", "quantity": 1}])["dry_run"]
+    assert obra.set_requirement_tdr(88, "t")["dry_run"]
     assert foto() == antes
 
 
@@ -324,7 +338,17 @@ def test_prompts():
                            "params": {"name": "revisar_presupuesto"}})
     assert e["error"]["code"] == -32602
     nombres = {h["name"] for h in mcp_esquemas.HERRAMIENTAS}
+
+    def props(e):        # los argumentos de las herramientas, a cualquier nivel
+        if isinstance(e, dict):
+            for k, v in e.items():
+                if k == "properties":
+                    yield from v
+                yield from props(v)
+    campos = {c for h in mcp_esquemas.HERRAMIENTAS for c in props(h["inputSchema"])}
     import re
     for _t, _d, _a, txt in mcp_prompts.PROMPTS.values():
         for w in re.findall(r"\b[a-z]+_[a-z_]+\b", txt):
-            assert w in nombres | {"model_id", "dry_run"}, w
+            assert w in nombres | campos | {
+                "model_id", "dry_run", "next_offset", "computed_duration",
+                "term_days", "programmed_days"}, w

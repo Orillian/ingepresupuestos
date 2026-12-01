@@ -223,6 +223,8 @@ def test_el_menu_dice_que_se_deshace(vista):
     textos = [a.text().split('\t')[0] for a in m.actions()]
     assert [x for x in textos if x] == [
         'Deshacer', 'Rehacer', 'Cortar', 'Copiar', 'Pegar', 'Duplicar', 'Eliminar',
+        'Multiplicar metrado por un factor…', 'Ajustar a un importe…',
+        'Purgar sub-partidas no usadas…',
         'Datos del proyecto…']
     m.aboutToShow.emit()
     assert not m.actions()[0].isEnabled()
@@ -418,7 +420,7 @@ def test_metrados_borrar_filas_y_botones(vista, cual):
     f = limpio()
     dueno = v._metrados_view if cual == 'hoja' else v
     des, reh = [next(b for b in dueno.findChildren(QPushButton) if b.text() == x
-                     and b.isVisibleTo(dueno) is not None) for x in '↶↷']
+                     and b.isVisibleTo(dueno) is not None) for x in '↺↻']
     assert not des.isEnabled() and not reh.isEnabled()
     if cual == 'hoja':
         v._metrados_view._eliminar_filas([fila, fila + 1])

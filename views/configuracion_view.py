@@ -96,6 +96,7 @@ class ConfiguracionView(QWidget):
         ('empresa',     N_("Empresa"),                 N_("General")),
         ('jornada',     N_("Jornada laboral"),         N_("General")),
         ('decimales',   N_("Decimales"),               N_("General")),
+        ('catalogos',   N_("Catálogos y datos"),       N_("General")),
         ('backups',     N_("Copias de seguridad"),     N_("Sistema")),
         ('exportacion', N_("Carpeta de exportación"),  N_("Sistema")),
         ('barra',       N_("Barra de título"),         N_("Sistema")),
@@ -109,7 +110,7 @@ class ConfiguracionView(QWidget):
         ('usuarios',    N_("Usuarios"),                N_("Cuenta")),
     )
     # Nombres viejos de pestaña que siguen llegando por `set_tab`.
-    _ALIAS = {'general': 'empresa', 'accesibilidad': 'apariencia'}
+    _ALIAS = {'general': 'empresa', 'accesibilidad': 'apariencia', 'datos': 'catalogos'}
     # Última sección abierta en la sesión (atributo de clase: la vista se
     # recrea al volver a entrar).
     _ultima_seccion = 'empresa'
@@ -177,6 +178,7 @@ class ConfiguracionView(QWidget):
             # aquí, con otro Guardar, confundía (Marco).
             'jornada':     lambda: self._pagina(self._card_jornada()),
             'decimales':   lambda: self._pagina(self._card_decimales()),
+            'catalogos':   self._make_tab_catalogos,
             'backups':     lambda: self._pagina(self._card_backups()),
             'exportacion': lambda: self._pagina(self._card_ruta_exportacion()),
             'barra':       lambda: self._pagina(self._card_barra_titulo()),
@@ -218,6 +220,11 @@ class ConfiguracionView(QWidget):
         # Fix Qt: los labels auto-creados por QFormLayout pintan palette-Window
         # (#f8f9fa) como fondo pese al QSS global transparente → cajita gris.
         self._fix_form_label_bg()
+
+    def _make_tab_catalogos(self) -> QWidget:
+        """Catálogos y datos (#70): el sitio único de las listas y la base limpia."""
+        from views.catalogo_usos_dialog import tarjeta_catalogos
+        return self._pagina(tarjeta_catalogos(self))
 
     def _pagina(self, *widgets, top: int = 18) -> QWidget:
         """Una sección: sus tarjetas apiladas dentro de un scroll propio."""
@@ -904,65 +911,86 @@ class ConfiguracionView(QWidget):
         nota.setStyleSheet(_NOTE_SS)
         vl.addWidget(nota)
 
-        _ATAJOS = [
-            ("Ctrl+N", tr("Nuevo Proyecto")),
-            ("Ctrl+O", tr("Abrir")),
-            ("Ctrl+P", tr("Imprimir")),
-            ("Ctrl+S", tr("Guardar (notas/memoria)")),
-            ("Ctrl+F", tr("Buscar partida")),
-            ("Ctrl+Z", tr("Deshacer")),
-            ("Ctrl+Y", tr("Rehacer")),
-            ("Ctrl+H", tr("Buscar y reemplazar")),
-            ("Ctrl+R", tr("Centro de Reportes")),
-            ("F5", tr("Recalcular")),
-            ("F2", tr("Editar partida")),
-            ("F1", tr("Atajos de teclado")),
-            ("Ins", tr("Agregar partida")),
-            ("Ctrl+Ins", tr("Agregar título")),
-            ("Ctrl+D", tr("Duplicar")),
-            ("Del", tr("Eliminar")),
-            ("Ctrl+C", tr("Copiar")),
-            ("Ctrl+V", tr("Pegar")),
-            ("Ctrl+X", tr("Cortar")),
-            ("Alt+Up", tr("Subir")),
-            ("Alt+Down", tr("Bajar")),
-            ("Alt+Right", tr("Bajar nivel")),
-            ("Alt+Left", tr("Subir nivel")),
-            ("Ctrl+Home", tr("Ir a primera partida")),
-            ("Ctrl+End", tr("Ir a última partida")),
-            ("Esc", tr("Deseleccionar")),
+        # Las filas salen de core/atajos.py — la misma fuente que F1 — y se
+        # rehacen al cambiar el perfil en Apariencia (antes era una lista fija).
+        self._atajos_cuerpo = QWidget()
+        self._atajos_cuerpo.setStyleSheet("background:transparent;")
+        self._atajos_cuerpo_vl = QVBoxLayout(self._atajos_cuerpo)
+        self._atajos_cuerpo_vl.setContentsMargins(0, 0, 0, 0)
+        self._atajos_cuerpo_vl.setSpacing(8)
+        vl.addWidget(self._atajos_cuerpo)
+        cmb = getattr(self, 'cmb_perfil_atajos', None)
+        if cmb is not None:
+            cmb.currentIndexChanged.connect(
+                lambda _i: self._refrescar_atajos(cmb.currentData()))
+            self._refrescar_atajos(cmb.currentData())
+        else:
+            self._refrescar_atajos(None)
+        return card
+
+    def _refrescar_atajos(self, perfil: str | None) -> None:
+        """Rehace la lista de atajos de la tarjeta con `perfil`."""
+        from core import atajos as _at
+        lay = self._atajos_cuerpo_vl
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._atajos_perfil_mostrado = perfil
+        lbl_p = QLabel(tr("Perfil de atajos: <b>{perfil}</b> — se cambia en "
+                          "Configuración ▸ Apariencia.").format(
+            perfil=_at.nombre(perfil)))
+        lbl_p.setObjectName("perfil_atajos")
+        lbl_p.setWordWrap(True)
+        lbl_p.setStyleSheet(f"color:{SLATE_700}; font-size:11px;"
+                            f" background:transparent; border:none;")
+        lay.addWidget(lbl_p)
+        secciones = [
+            (tr('Generales'), _at.filas_generales()),
+            (tr('Árbol de partidas — perfil {perfil}').format(
+                perfil=_at.nombre(perfil)), _at.filas_arbol(perfil)),
         ]
-
-        grid = QHBoxLayout()
-        grid.setSpacing(24)
-
-        col_size = 8
-        for col_start in range(0, len(_ATAJOS), col_size):
-            col_vl = QVBoxLayout()
+        cols = QWidget()
+        cols.setStyleSheet("background:transparent;")
+        hl = QHBoxLayout(cols)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(24)
+        for seccion, filas in secciones:
+            col = QWidget()
+            col.setStyleSheet("background:transparent;")
+            col_vl = QVBoxLayout(col)
+            col_vl.setContentsMargins(0, 0, 0, 0)
             col_vl.setSpacing(4)
-            for key, desc in _ATAJOS[col_start:col_start + col_size]:
+            lbl_s = QLabel(seccion)
+            lbl_s.setWordWrap(True)
+            lbl_s.setStyleSheet(f"color:{SLATE_700}; font-size:12px; font-weight:700;"
+                                f" background:transparent; border:none;")
+            col_vl.addWidget(lbl_s)
+            for key, desc in filas:
                 row_hl = QHBoxLayout()
                 row_hl.setSpacing(8)
                 lbl_key = QLabel(key)
-                lbl_key.setFixedWidth(80)
+                lbl_key.setObjectName("atajo_tecla")
+                lbl_key.setMinimumWidth(110)
                 lbl_key.setStyleSheet(
                     f"color:{SLATE_700}; font-size:11px; font-weight:700;"
                     f" font-family:monospace; background:transparent; border:none;"
                 )
                 lbl_desc = QLabel(desc)
+                lbl_desc.setObjectName("atajo_desc")
+                lbl_desc.setWordWrap(True)
                 lbl_desc.setStyleSheet(
                     f"color:{SLATE_500}; font-size:11px;"
                     f" background:transparent; border:none;"
                 )
                 row_hl.addWidget(lbl_key)
-                row_hl.addWidget(lbl_desc)
-                row_hl.addStretch()
+                row_hl.addWidget(lbl_desc, 1)
                 col_vl.addLayout(row_hl)
-            grid.addLayout(col_vl)
-
-        grid.addStretch()
-        vl.addLayout(grid)
-        return card
+            col_vl.addStretch()
+            hl.addWidget(col, 1, Qt.AlignTop)
+        lay.addWidget(cols)
 
     # ── Card decimales ────────────────────────────────────────────────────
 
@@ -1160,6 +1188,29 @@ class ConfiguracionView(QWidget):
             f"background:transparent; border:none;"
         )
         vl.addWidget(self.lbl_escala_estado)
+
+        # Perfil de atajos del árbol del presupuesto (issue #67).
+        from PySide6.QtWidgets import QComboBox
+        from core import atajos as _at
+        hl_at = QHBoxLayout()
+        lbl_at = QLabel(tr("Atajos de teclado del presupuesto:"))
+        lbl_at.setStyleSheet(f"color:{SLATE_700}; background:transparent; border:none;")
+        hl_at.addWidget(lbl_at)
+        self.cmb_perfil_atajos = QComboBox()
+        for clave, p in _at.PERFILES.items():
+            self.cmb_perfil_atajos.addItem(tr(p['nombre']), clave)
+        self.cmb_perfil_atajos.setCurrentIndex(
+            max(0, self.cmb_perfil_atajos.findData(_at.perfil_activo())))
+        self.cmb_perfil_atajos.currentIndexChanged.connect(
+            lambda _i: _at.set_perfil(self.cmb_perfil_atajos.currentData()))
+        self.cmb_perfil_atajos.setToolTip(tr(
+            "Teclas del árbol de partidas. En todos los perfiles Ctrl+B busca y "
+            "F6–F11 abren los reportes. «Clásico A»: Ctrl+Ins agrega un título y "
+            "Ctrl+E edita. «Clásico B»: Ctrl+T agrega un título y Ctrl+flechas "
+            "mueven y cambian de nivel. F1 en el proyecto muestra las del perfil elegido."))
+        hl_at.addWidget(self.cmb_perfil_atajos)
+        hl_at.addStretch()
+        vl.addLayout(hl_at)
         return card
 
     # ── Acciones ──────────────────────────────────────────────────────────

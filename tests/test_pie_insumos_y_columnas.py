@@ -7,7 +7,7 @@
 Corre con:  QT_QPA_PLATFORM=offscreen venv/bin/python3 tests/test_pie_insumos_y_columnas.py
 
 Bugs:
-- La ✕ de una línea del pie de presupuesto borraba SIEMPRE la última.
+- La × de una línea del pie de presupuesto borraba SIEMPRE la última.
 - El Resumen no seguía al sub-presupuesto al cambiar de pestaña.
 - El donut se encogía hasta 160 px y «Total» se pisaba con el monto.
 - En la pestaña Insumos los subcontratos salían mezclados con materiales.
@@ -128,7 +128,7 @@ def test_la_x_borra_la_linea_de_su_fila():
     assert len(antes) >= 3, antes
     lista = _lista_pie(v)
     fila = lista.itemWidget(lista.item(1))
-    x = [b for b in fila.findChildren(QPushButton) if b.text() == "✕"][0]
+    x = [b for b in fila.findChildren(QPushButton) if b.text() == "×"][0]
     x.click()
     despues = _nombres_pie(v)
     assert despues == antes[:1] + antes[2:], (antes, despues)   # se fue la 2ª, no la última
@@ -198,7 +198,9 @@ def test_el_donut_pide_el_ancho_de_su_leyenda():
     w_amt, w_pct = ch._columnas_leyenda(fm)
     fb = QFont(f); fb.setBold(True)
     minimo = 28 + QFontMetrics(fb).horizontalAdvance("Total") + 8 + w_amt + ch._GAP + w_pct + 10
-    assert ch.minimumSizeHint().width() == minimo > 160, (ch.minimumSizeHint(), minimo)
+    # «>=»: desde la issue #47 el mínimo también deja cada entrada en una
+    # línea con el cuerpo menor (tests/test_iconos_barra_arbol.py).
+    assert ch.minimumSizeHint().width() >= minimo > 160, (ch.minimumSizeHint(), minimo)
     assert ch.sizeHint().width() >= minimo
     assert ch.minimumWidth() == 0            # el hint manda, no un fijo
     # Sin moneda no hay fila Total ni columna de montos: cabe en lo de siempre.

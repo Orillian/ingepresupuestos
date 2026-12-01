@@ -136,6 +136,7 @@ def crear_desde_partida(conn, proyecto_id, part_id) -> int:
         raise ValueError(tr("Elija una partida con análisis de costos."))
     items = conn.execute(
         "SELECT ai.recurso_id, ai.cuadrilla, ai.cantidad, ai.sub_partida_id,"
+        "       ai.desperdicio,"
         "       COALESCE(ai.precio, r.precio) AS precio FROM acu_items ai"
         " JOIN recursos r ON r.id = ai.recurso_id WHERE ai.partida_id=?"
         " ORDER BY ai.orden IS NULL, ai.orden, ai.id", (part_id,)).fetchall()
@@ -184,7 +185,9 @@ def enlazar(conn, part_id, sub_id, cantidad=1.0, orden=None) -> int:
 
 
 def _firma(items) -> list:
-    return sorted((i['recurso_id'], round(i['cantidad'] or 0, 6)) for i in items)
+    from core.database import _desp_item
+    return sorted((i['recurso_id'], round(i['cantidad'] or 0, 6),
+                   round(_desp_item(i), 6)) for i in items)
 
 
 def _gemela(conn, proyecto_id, descripcion, unidad, items):
@@ -192,7 +195,7 @@ def _gemela(conn, proyecto_id, descripcion, unidad, items):
     (los precios los pone el proyecto). None si no hay."""
     firma = _firma(items)
     for sid in _buscar(conn, proyecto_id, descripcion, unidad):
-        if _firma(conn.execute("SELECT recurso_id, cantidad FROM acu_items"
+        if _firma(conn.execute("SELECT recurso_id, cantidad, desperdicio FROM acu_items"
                                " WHERE partida_id=?", (sid,)).fetchall()) == firma:
             return sid
     return None
@@ -262,6 +265,27 @@ def eliminar(conn, sub_id, forzar=False) -> list[int]:
     for a in afectadas:
         _recalcular_pu(conn, a['id'])
     return [a['id'] for a in afectadas]
+
+
+def no_usadas(conn, proyecto_id) -> list[dict]:
+    """Las sub-partidas del proyecto que ningún ACU usa: lo que «Purgar
+    análisis no usados» de PowerCost quitaría. En esta app cada partida del
+    presupuesto lleva su ACU dentro, así que los únicos análisis que pueden
+    quedar sueltos son las sub-partidas."""
+    return [f for f in listar(conn, proyecto_id) if not f['n_usos']]
+
+
+def purgar(conn, proyecto_id, ids) -> list[int]:
+    """Borra las sub-partidas `ids` que SIGUEN sin uso (se vuelve a mirar
+    aquí: entre la lista y la confirmación pudo cambiar algo). Nunca toca
+    una en uso ni una de otro proyecto. Devuelve las borradas. Sin commit."""
+    libres = {f['id'] for f in no_usadas(conn, proyecto_id)}
+    borradas = []
+    for sid in ids:
+        if sid in libres:
+            eliminar(conn, sid)          # sin `forzar`: si está en uso, falla
+            borradas.append(sid)
+    return borradas
 
 
 def usadas_en(conn, part_ids) -> list:

@@ -330,6 +330,13 @@ def test_el_esquema_cambia_el_color_del_titulo_en_el_pdf():
     """Con Monocromo, el título de nivel 1 del Presupuesto sale negro; con
     Clásico, rojo. Se lee el color de relleno de las letras con pdfplumber."""
     import pdfplumber
+    import re
+
+    def _negrita(fontname: str) -> bool:
+        # Linux: «ABCDEF+Inter-Bold». Windows nombra el subset por peso
+        # («/Inter-0-700»), sin «Bold»: vale un peso de 600 o más.
+        m = re.search(r'-(\d{3})$', fontname)
+        return 'Bold' in fontname or (m is not None and int(m.group(1)) >= 600)
 
     def _color_titulo():
         fd, path = tempfile.mkstemp(suffix='_esq.pdf')
@@ -341,7 +348,7 @@ def test_el_esquema_cambia_el_color_del_titulo_en_el_pdf():
             # La primera palabra en mayúsculas y negrita bajo la cabecera de
             # la tabla es el título de nivel 1.
             for ch in pg.chars:
-                if ch['text'].isalpha() and ch['text'].isupper() and 'Bold' in (ch.get('fontname') or '') \
+                if ch['text'].isalpha() and ch['text'].isupper() and _negrita(ch.get('fontname') or '') \
                         and ch['top'] > 120:
                     c = ch.get('non_stroking_color')
                     return tuple(round(float(x), 2) for x in (c if isinstance(c, (list, tuple)) else [c]))
@@ -482,3 +489,35 @@ def test_los_editables_obedecen_a_encabezado_y_pie_apagados():
         assert h0 and f0_ and (np0, nt0) == (np1, nt1)
     finally:
         _flags(False, False)
+
+
+def test_los_combos_de_pagina_y_texto_no_cortan_la_opcion():
+    """Windows 11 al 125 %: «Estrecha (Ro…o Condensed)» salía cortada con el
+    ancho fijo de 220 px. Se simula con la letra más grande y el QSS real."""
+    from PySide6.QtGui import QFont, QFontMetrics
+    from views.formato_reporte_dialog import FormatoReporteDialog
+    app = QApplication.instance()
+    fuente, qss = app.font(), app.styleSheet()
+    qss_real = open(os.path.join(os.path.dirname(__file__), '..', 'resources',
+                                 'styles', 'main.qss'), encoding='utf-8').read()
+    try:
+        app.setStyleSheet(qss_real)
+        for puntos in (10, 12.5, 15):
+            f = QFont(fuente)
+            f.setPointSizeF(puntos)
+            app.setFont(f)
+            dlg = FormatoReporteDialog()
+            for cmb in (dlg.cmb_fuente, dlg.cmb_escala_texto):
+                fm = QFontMetrics(cmb.font())
+                largo = max(fm.horizontalAdvance(cmb.itemText(i))
+                            for i in range(cmb.count()))
+                # El texto + el relleno del QSS (10 px por lado) + la flecha.
+                assert cmb.minimumWidth() >= largo + 20 + 16, (
+                    puntos, cmb.itemText(cmb.count() - 1), cmb.minimumWidth(),
+                    largo)
+                assert cmb.minimumWidth() >= cmb.sizeHint().width()
+                assert cmb.maximumWidth() > 10_000       # ya no es fijo
+            dlg.deleteLater()
+    finally:
+        app.setFont(fuente)
+        app.setStyleSheet(qss)

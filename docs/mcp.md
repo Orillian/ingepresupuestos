@@ -36,11 +36,15 @@ Al cerrar sesión se apaga.
 | `search_library`, `search_resources` | Biblioteca de partidas, catálogo de insumos |
 | `validate` | Partidas sin metrado, sin ACU, con precio cero, etc. |
 | `screenshot` | La vista del proyecto (nunca Configuración, usuarios ni acceso) |
-| `get_specs`, `get_memoria` | Especificaciones técnicas (cuáles faltan y su texto) y memoria descriptiva |
+| `get_specs`, `get_memoria` | Especificaciones técnicas (cuáles faltan y su texto) y memoria descriptiva. `get_specs` con `title_item_id` (las partidas de un título) o `item_ids` trae además, de cada partida, unidad, metrado, rendimiento y los insumos de su ACU por tipo, con los de sus sub-partidas: lo necesario para redactar un título en una sola llamada (40 por página con ACU; `next_offset` dice si hay más). `get_memoria` trae además el contexto para redactarla: datos generales, ubicación, plazo, sub-presupuestos, títulos de nivel 1 y 2 con sus montos, el pie impreso con el total en letras y las 25 partidas de mayor monto (`with_context: false` lo quita) |
 | `get_overhead`, `get_formula` | Detalle de gastos generales; fórmula polinómica, K e incidencia de cada índice |
-| `get_schedule`, `s_curve` | Cronograma con ruta crítica; curva S programada y real |
+| `get_schedule`, `s_curve` | Cronograma con ruta crítica; curva S programada y real. `get_schedule` trae de cada partida su título, metrado, rendimiento y la duración calculada ⌈metrado / rendimiento⌉, y el plazo |
 | `list_valuations`, `get_valuation` | Valorizaciones de obra y su detalle |
+| `list_requirements`, `get_requirement` | Requerimientos de obra (Control de Obra): estado, categoría y tipo; el detalle con P.U., presupuestado, ya pedido y saldo, el total en letras, el TDR y el acero en varillas por diámetro |
 | `bim_models`, `bim_diff` | Modelos registrados; qué cambió en el modelo |
+| `where_used` | ¿Dónde se usa? un insumo, un CU de la biblioteca o una unidad (solo en los proyectos que ves) |
+| `list_subitems` | Sub-partidas del proyecto, su PU y qué partidas las usan |
+| `get_crews` | Categorías de mano de obra con su FSR y cuadrillas, con su `resource_id` |
 
 | Escribir | |
 |---|---|
@@ -48,17 +52,25 @@ Al cerrar sesión se apaga.
 | `update_project`, `set_footer` (y `get_footer` para leer) | Datos generales y pie |
 | `create_project`, `add_items` | Proyecto nuevo; títulos y partidas (desde biblioteca, con su ACU) |
 | `set_metrado` | Planilla o cantidad. Si ya hay planilla exige `replace: true` |
-| `set_acu`, `set_price`, `set_schedule` | Análisis, precio del insumo **en ese proyecto**, cronograma |
-| `set_specs`, `set_memoria` | Redactar especificaciones y memoria. No pisan un texto sin `replace: true` ni pierden imágenes sin `discard_images: true` |
+| `set_acu`, `set_price`, `set_schedule` | Análisis, precio del insumo **en ese proyecto**, cronograma. `set_schedule` toma las predecesoras por `item_id` (no por número de fila), rechaza un ciclo nuevo y avisa (`warnings`) si el fin pasa del plazo, si quedan partidas sin duración o si ya había ciclos |
+| `set_specs`, `set_memoria` | Redactar especificaciones y memoria. No pisan un texto sin `replace: true` ni pierden imágenes sin `discard_images: true`. `set_specs` guarda igual pero responde `warnings` por partida si no tiene ACU o si MATERIALES o EQUIPOS nombran insumos que su ACU no tiene (sin tildes ni mayúsculas, tolera plurales; no avisa por lo genérico, como «herramientas manuales», ni en partidas globales o de servicio). `set_memoria` avisa si una línea de «presupuesto total» o «monto total» cita un monto que no es del presupuesto |
 | `set_overhead` | Detalle de gastos generales u otro rubro del pie |
 | `set_formula` | Fórmula polinómica, automática o con los grupos que se le den; los coeficientes los calcula la app. `preview: true` no guarda |
 | `create_valuation`, `set_valuation_progress` | Valorizaciones: solo «En ejecución», nunca una cerrada ni lo que sale del cuaderno de obra |
+| `create_requirement`, `set_requirement_tdr` | Requerimiento siguiente de una categoría, con insumos de los ACU del proyecto (no mano de obra: va por planilla), extras a mano o lo pendiente de la categoría (`from_balance`, como «precargar» en la app); y su TDR o especificaciones. Solo «En ejecución» y en un requerimiento abierto. Cerrar, reabrir y borrar se hacen en la app |
 | `bim_apply`, `link_elements`, `show_in_model` | Registrar o actualizar el modelo, vincular, señalar en IngeTrazo |
-| `export_report` | PDF, o Excel y Word de los reportes que los tienen, en una ruta absoluta; no sobrescribe sin `overwrite: true` |
+| `export_report` | PDF, o Excel y Word de los reportes que los tienen, en una ruta absoluta; no sobrescribe sin `overwrite: true`. `sub_budget_id` saca un solo sub-presupuesto; `presupuesto_formula` separa por fórmula polinómica |
+| `replace_resource` | Cambia un insumo por otro en los ACU de **un** proyecto (o de algunas partidas); no toca el catálogo |
+| `multiply_quantities`, `set_separator` | Metrado × factor (con planilla, agrega la fila «Factor ×f»); línea simple, gruesa o doble bajo una fila |
+| `create_subitem`, `purge_subitems` | Sub-partida vacía, desde la biblioteca o desde una partida; borrar las que nadie usa. `set_acu` las mete en un ACU con `subitem_id` |
 | `undo_last` | Deshace el último cambio hecho por el asistente |
 
 Las partidas con elementos BIM vinculados se miden por el modelo: `set_metrado`
-se niega en ellas. El catálogo y la biblioteca son de solo lectura.
+se niega en ellas y `multiply_quantities` las salta. El catálogo y la biblioteca
+son de solo lectura: «Reemplazar por…» en todo el catálogo, unir unidades y
+«Empezar con base limpia» se hacen en la app, porque cambian datos que
+`undo_last` no puede devolver. Las cuadrillas y el FSR también se editan en la
+app (crean y re-precian insumos del catálogo).
 
 Los cronogramas que exporta `export_report` son los del reporte general, no el
 Gantt con las opciones de la pestaña Cronograma.
@@ -74,7 +86,16 @@ está `bim_diff`); `set_formula` usa `preview`.
 
 El cliente los ofrece en su menú: presupuestar el modelo BIM, revisar el
 presupuesto, qué cambió en el modelo, presupuesto desde una descripción, redactar
-especificaciones y armar la fórmula polinómica.
+especificaciones, redactar la memoria descriptiva, armar el cronograma de obra,
+armar un requerimiento con su TDR y armar la fórmula polinómica.
+
+Los que redactan documentos usan el mismo texto base que la IA de la app
+(`core/prompts_ia.py`): las especificaciones salen con las mismas siete
+secciones (descripción, materiales, equipos y herramientas, método de
+ejecución, control de calidad, método de medición y forma de pago) y la
+memoria con las mismas diez; el cronograma sigue la misma secuencia
+constructiva que «Auto-programar con IA», y el TDR las mismas instrucciones
+que «Generar con IA» de Control de Obra.
 
 ## Deshacer
 

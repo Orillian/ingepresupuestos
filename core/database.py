@@ -78,6 +78,55 @@ def cantidad_acu(cantidad, tipo) -> float:
     return _rn(cantidad or 0, get_decimales_cant_acu(tipo))
 
 
+# ── Desperdicio por insumo (issue #59) ───────────────────────────────────────
+# `acu_items.desperdicio` (y `biblioteca_acu_items.desperdicio`) es un % sobre
+# la cantidad. Se GUARDA la cantidad neta, la que el usuario teclea; la que se
+# compra y se cobra es la efectiva = neta × (1 + d/100), y sale SOLO de aquí:
+# `cantidad_efectiva` para Python (`_pu_desde_items`, `get_acu_items` y todo lo
+# que cuelga de ellos: insumos, reportes, MCP) y `SQL_CANT_EFECTIVA` para la
+# vista `acu_hojas` (requerimientos, fórmula polinómica, parte diario…).
+# Con d = 0 la cuenta es la de siempre (× 1.0 exacto).
+# Solo admiten desperdicio las líneas cuya cantidad se teclea y se compra:
+# materiales y subcontratos. La mano de obra y el equipo salen de la cuadrilla
+# (o son horas/días: no hay merma), un % es overhead y una sub-partida lleva
+# el desperdicio dentro de su propio análisis. Lo vigila `admite_desperdicio`
+# en cada escritura; el cálculo no vuelve a mirar el tipo.
+
+def factor_desperdicio(desperdicio) -> float:
+    return 1 + (desperdicio or 0) / 100
+
+
+def cantidad_efectiva(cantidad, desperdicio, tipo) -> float:
+    """Cantidad del ACU con su desperdicio, redondeada como se ve."""
+    return cantidad_acu((cantidad or 0) * factor_desperdicio(desperdicio), tipo)
+
+
+SQL_CANT_EFECTIVA = "{a}cantidad * (1 + COALESCE({a}desperdicio, 0) / 100.0)"
+
+
+def nota_desperdicio(desperdicio) -> str:
+    """«desp. 5 %» para los reportes del ACU; '' sin desperdicio. La cantidad
+    impresa ya es la efectiva: la nota dice de dónde sale."""
+    d = float(desperdicio or 0)
+    return f"desp. {d:g} %" if d else ''
+
+
+def admite_desperdicio(tipo, unidad, sub_partida_id=None) -> bool:
+    """¿Puede llevar % de desperdicio esta línea del ACU? MAT y SC con
+    cantidad propia; no MO ni EQ, ni un %, ni una sub-partida."""
+    return (tipo not in ('MO', 'EQ')
+            and not (unidad or '').strip().startswith('%')
+            and not sub_partida_id)
+
+
+def _desp_item(it) -> float:
+    """`desperdicio` de una fila (dict o sqlite3.Row); 0 si no viene."""
+    try:
+        return it['desperdicio'] or 0
+    except (KeyError, IndexError):
+        return 0
+
+
 def _tipo_item(it) -> str | None:
     """`tipo` de una fila de ACU, sea dict o sqlite3.Row (que no tiene .get)."""
     try:
@@ -149,9 +198,11 @@ def recurso_por_dia(tipo, unidad) -> bool:
 
 def partida_global(unidad) -> bool:
     """True si la PARTIDA es global (glb/est/serv): cantidad directa, sin
-    cuadrilla/rendimiento (comportamiento PowerCost)."""
+    cuadrilla/rendimiento (comportamiento PowerCost). «P.A.» (partida alzada)
+    es la global de España: quien la usa en vez de gbl debe poder cambiarla
+    sin que el cálculo cambie (issue #70)."""
     u = (unidad or '').strip().rstrip('.').lower()
-    return u in ('glb', 'gbl', 'est', 'serv')
+    return u in ('glb', 'gbl', 'est', 'serv', 'p.a', 'pa')
 
 
 # Palabras clave de acero en la descripción de una partida.
@@ -227,6 +278,8 @@ def mover_insumo_acu(conn, part_id: int, acu_item_id: int, paso: int) -> bool:
     ids[i], ids[j] = ids[j], ids[i]
     conn.executemany("UPDATE acu_items SET orden = ? WHERE id = ?",
                      [(n, x) for n, x in enumerate(ids)])
+    from core.acu_vinculo import sincronizar       # el orden también se comparte
+    sincronizar(conn, part_id)
     return True
 
 
@@ -300,13 +353,15 @@ def get_db():
 _VISTAS_SUBPARTIDAS = (
     ('partidas_ppto',
      "SELECT * FROM partidas WHERE COALESCE(es_subanalisis, 0) = 0"),
+    # `cantidad` es la EFECTIVA, con el desperdicio del insumo (issue #59).
     ('acu_hojas',
-     "SELECT id, partida_id, recurso_id, cuadrilla, cantidad, precio, orden,"
+     "SELECT id, partida_id, recurso_id, cuadrilla,"
+     "       " + SQL_CANT_EFECTIVA.format(a='') + " AS cantidad, precio, orden,"
      "       1.0 AS factor, partida_id AS origen_id, 0 AS linea_sub"
      "  FROM acu_items WHERE sub_partida_id IS NULL"
      " UNION ALL "
      "SELECT h.id, ai.partida_id, h.recurso_id, h.cuadrilla,"
-     "       h.cantidad * ai.cantidad, h.precio, h.orden,"
+     "       " + SQL_CANT_EFECTIVA.format(a='h.') + " * ai.cantidad, h.precio, h.orden,"
      "       ai.cantidad, ai.sub_partida_id, ai.id"
      "  FROM acu_items ai JOIN acu_items h ON h.partida_id = ai.sub_partida_id"
      " WHERE ai.sub_partida_id IS NOT NULL"),
@@ -706,6 +761,10 @@ def init_db():
     conn.executescript(_bim_sql)
     from core.titulos import TABLA_SQL as _titulos_sql
     conn.executescript(_titulos_sql)
+    # Categorías con FSR y cuadrillas de México (issue #76): tablas nuevas,
+    # CREATE IF NOT EXISTS, así que la migración es idempotente.
+    from core.cuadrillas import TABLAS_SQL as _cuadrillas_sql
+    conn.executescript(_cuadrillas_sql)
     conn.commit()
     # Migración: agregar columnas nuevas si no existen (SQLite no soporta IF NOT EXISTS en ALTER)
     for col, ddl in [
@@ -748,6 +807,9 @@ def init_db():
         ('longitud',      "ALTER TABLE proyectos ADD COLUMN longitud REAL"),
         ('altitud',       "ALTER TABLE proyectos ADD COLUMN altitud REAL"),
         ('bib_precio',    "ALTER TABLE biblioteca_acu_items ADD COLUMN precio REAL"),
+        # % de desperdicio por insumo (issue #59): ver `cantidad_efectiva`.
+        ('desperdicio',     "ALTER TABLE acu_items ADD COLUMN desperdicio REAL DEFAULT 0"),
+        ('bib_desperdicio', "ALTER TABLE biblioteca_acu_items ADD COLUMN desperdicio REAL DEFAULT 0"),
         ('metrado_tipo',  "ALTER TABLE partidas ADD COLUMN metrado_tipo TEXT"),
         ('vd_origen',     "ALTER TABLE valorizacion_detalle ADD COLUMN origen TEXT DEFAULT 'manual'"),
         ('req_categoria', "ALTER TABLE requerimientos ADD COLUMN categoria TEXT DEFAULT ''"),
@@ -785,6 +847,19 @@ def init_db():
         # `formula_periodos` NO lleva formula_id: la fecha del presupuesto base,
         # la del reajuste y el área geográfica son de la OBRA, y todas sus
         # fórmulas comparten las mismas.
+        # Separador de PowerCost: línea debajo de la fila en el árbol y en el
+        # PDF del presupuesto. '' = ninguna; 'simple' | 'gruesa' | 'doble'.
+        # Es un atributo de la fila, NO una fila nueva: así no toca la
+        # numeración, los totales, las exportaciones ni los importadores.
+        ('part_separador', "ALTER TABLE partidas ADD COLUMN separador TEXT DEFAULT ''"),
+        # ACU vinculado (issue #45): mismo valor en el mismo proyecto = las
+        # partidas comparten insumos y rendimiento. Ver `core/acu_vinculo.py`.
+        ('acu_vinculo', "ALTER TABLE partidas ADD COLUMN acu_vinculo INTEGER"),
+        # Quién administra la obra, que no siempre es el cliente (issue #63).
+        # Texto libre; el Dashboard filtra por él.
+        ('proy_administrador', "ALTER TABLE proyectos ADD COLUMN administrador TEXT DEFAULT ''"),
+        # Proveedor del insumo, para separar las compras (issue #60).
+        ('rec_proveedor', "ALTER TABLE recursos ADD COLUMN proveedor TEXT DEFAULT ''"),
     ]:
         try:
             conn.execute(ddl)
@@ -896,7 +971,8 @@ def init_db():
                       OR LOWER(COALESCE(r.unidad,'')) LIKE '%eq%'""")]
             for cu_id in afectados:
                 items = [dict(x) for x in conn.execute(
-                    """SELECT ai.cantidad, COALESCE(ai.precio, r.precio, 0) AS precio,
+                    """SELECT ai.cantidad, ai.desperdicio,
+                              COALESCE(ai.precio, r.precio, 0) AS precio,
                               r.unidad, r.tipo
                        FROM biblioteca_acu_items ai
                        JOIN recursos r ON r.id = ai.recurso_id
@@ -1280,32 +1356,38 @@ def calcular_totales(proyecto_id, conn=None):
         items_con_total.append({'partida': dict(p), 'total': total})
 
     cd = sum(parciales.values())
-
-    # El pie sale de `core.pie.calcular_pie`, su único cálculo (issue #3).
-    # None = el proyecto nunca configuró su pie → fórmula simple con los
-    # campos del proyecto. Si existe CUALQUIER línea (aunque todas estén
-    # inactivas) manda el pie: «todo desactivado» no debe caer al cálculo
-    # simple y aplicar en silencio `utilidad_pct` / `igv_pct`.
-    from core.pie import calcular_pie, es_impuesto
-    lineas, total_obra = calcular_pie(conn, proyecto_id, cd)
-    if lineas is not None:
-        gf = sum(l['valor'] for l in lineas if l['codigo'] == 'GG')
-        utilidad = sum(l['valor'] for l in lineas if l['codigo'] == 'UTIL')
-        igv = sum(l['valor'] for l in lineas
-                  if l['tipo'] != 'subtotal' and es_impuesto(l) and l['codigo'] == 'IGV')
-        subs = [l['valor'] for l in lineas if l['tipo'] == 'subtotal']
-        subtotal = subs[-1] if subs else cd + gf + utilidad
-    else:
-        # Fallback: fórmula simple desde campos del proyecto
-        from core.pie import lineas_simples
-        simples, total_obra = lineas_simples(proyecto, cd)
-        val = {l['codigo']: l['valor'] for l in simples}
-        gf, utilidad = val.get('GG', 0.0), val.get('UTIL', 0.0)
-        subtotal, igv = val['SUB'], val.get('IGV', 0.0)
-
+    totales = totales_de_cd(conn, proyecto_id, cd, proyecto)
     if propia:
         conn.close()
-    return items_con_total, {
+    return items_con_total, totales
+
+
+def totales_de_cd(conn, proyecto_id, cd, proyecto=None) -> dict:
+    """`{cd, gf, utilidad, subtotal, igv, total}` aplicando el pie del
+    proyecto a un costo directo `cd`. Es la regla de `calcular_totales`; los
+    reportes de un solo sub-presupuesto (issue #77) la aplican al CD de ese
+    sub, igual que la tarjeta «Resumen de costos» de la pestaña Resumen."""
+    if proyecto is None:
+        proyecto = conn.execute("SELECT * FROM proyectos WHERE id=?",
+                                (proyecto_id,)).fetchone()
+    # El total es el del pie IMPRESO, `core.pie.pie_efectivo` (issue #56):
+    # el configurado o, si el proyecto nunca abrió su pestaña «Pie», el
+    # simple con sus porcentajes. Antes este cálculo tenía su propio
+    # respaldo y el «Son: …» (que lee de aquí) y la fila del total (que lee
+    # de `pie_efectivo`) eran dos caminos. Si existe CUALQUIER línea (aunque
+    # todas estén inactivas) manda el pie: «todo desactivado» no cae al
+    # cálculo simple.
+    from core.pie import es_impuesto, pie_efectivo
+    lineas, total_obra = pie_efectivo(conn, proyecto_id, cd, proyecto)
+    lineas = lineas or []
+    gf = sum(l['valor'] for l in lineas if l['codigo'] == 'GG')
+    utilidad = sum(l['valor'] for l in lineas if l['codigo'] == 'UTIL')
+    igv = sum(l['valor'] for l in lineas
+              if l['tipo'] != 'subtotal' and es_impuesto(l) and l['codigo'] == 'IGV')
+    subs = [l['valor'] for l in lineas if l['tipo'] == 'subtotal']
+    subtotal = subs[-1] if subs else cd + gf + utilidad
+
+    return {
         'cd': cd, 'gf': gf, 'utilidad': utilidad,
         'subtotal': subtotal, 'igv': igv, 'total': total_obra
     }
@@ -1361,17 +1443,19 @@ def es_herramienta_pct(tipo, unidad) -> bool:
 
 
 def _pu_desde_items(items) -> float:
-    """Suma el costo unitario a partir de filas (cantidad, precio, unidad, tipo)
-    del ACU. Mismas reglas que la app: parciales redondeados a decimales de
-    montos; overhead %MO/%MAT al final sobre el subtotal de su tipo."""
+    """Suma el costo unitario a partir de filas (cantidad, precio, unidad, tipo
+    y, si viene, desperdicio) del ACU. Mismas reglas que la app: parciales
+    redondeados a decimales de montos, con la cantidad efectiva (issue #59);
+    overhead %MO/%MAT al final sobre el subtotal de su tipo, ya con
+    desperdicio."""
     totales_tipo = {'MO': 0.0, 'MAT': 0.0, 'EQ': 0.0, 'SC': 0.0}
     pct_pending = []
     for it in items:
         if (it['unidad'] or '').startswith('%'):
             pct_pending.append(it)
         else:
-            parcial = _rn(cantidad_acu(it['cantidad'], _tipo_item(it)) * (it['precio'] or 0),
-                          _DECIMALES_PPTO)
+            parcial = _rn(cantidad_efectiva(it['cantidad'], _desp_item(it), _tipo_item(it))
+                          * (it['precio'] or 0), _DECIMALES_PPTO)
             tipo = it['tipo'] if it['tipo'] in totales_tipo else 'MAT'
             totales_tipo[tipo] += parcial
     cu = sum(totales_tipo.values())
@@ -1391,12 +1475,18 @@ def _recalcular_pu(conn, part_id: int, _vistos: frozenset = frozenset()) -> floa
     para que los llamadores no tengan que saber que existe. `_vistos` corta
     un ciclo que se hubiera colado por un archivo ajeno."""
     items = conn.execute(
-        """SELECT ai.cantidad, COALESCE(ai.precio, r.precio, 0) as precio, r.unidad, r.tipo
+        """SELECT ai.cantidad, ai.desperdicio, COALESCE(ai.precio, r.precio, 0) as precio,
+                  r.unidad, r.tipo
            FROM acu_items ai JOIN recursos r ON r.id=ai.recurso_id WHERE ai.partida_id=?""",
         (part_id,)
     ).fetchall()
     cu = _pu_desde_items(items)
     conn.execute("UPDATE partidas SET precio_unitario=? WHERE id=?", (cu, part_id))
+    # ACU vinculado (issue #45): la partida que se recalcula manda sobre las
+    # de su grupo. Este es el paso común de toda edición del ACU, así que
+    # ningún sitio que guarda tiene que saber que existen los grupos.
+    from core.acu_vinculo import sincronizar
+    sincronizar(conn, part_id, cu)
     vistos = _vistos | {part_id}
     padres = [r[0] for r in conn.execute(
         "SELECT DISTINCT partida_id FROM acu_items WHERE sub_partida_id=?", (part_id,))]
@@ -1420,7 +1510,7 @@ def partidas_pu_inconsistente(conn, pid: int) -> list[dict]:
     ``[{'partida_id', 'item', 'descripcion', 'pu_guardado', 'pu_acu'}, ...]``
     ordenado por ítem."""
     rows = conn.execute(
-        """SELECT ai.partida_id, ai.cantidad,
+        """SELECT ai.partida_id, ai.cantidad, ai.desperdicio,
                   COALESCE(ai.precio, r.precio, 0) AS precio, r.unidad, r.tipo,
                   p.item, p.descripcion, p.precio_unitario,
                   p.es_subanalisis, ai.sub_partida_id
@@ -1538,6 +1628,7 @@ def get_acu_items(conn, part_id: int) -> list[dict]:
     """
     items = conn.execute(
         """SELECT ai.id, ai.recurso_id, ai.cuadrilla, ai.cantidad,
+                  COALESCE(ai.desperdicio, 0) AS desperdicio,
                   COALESCE(sp.item, r.codigo) AS codigo,
                   COALESCE(sp.descripcion, r.descripcion) AS descripcion, r.tipo,
                   COALESCE(sp.unidad, r.unidad) AS unidad, r.indice_inei,
@@ -1556,11 +1647,17 @@ def get_acu_items(conn, part_id: int) -> list[dict]:
     pct_pending = []
 
     for it in result:
+        # `cantidad_neta` = la tecleada (la que se edita); `cantidad` = la
+        # efectiva, con desperdicio: la que multiplica, se compra y se
+        # imprime (issue #59). Sin desperdicio son la misma.
+        it['cantidad_neta'] = it['cantidad']
         if (it['unidad'] or '').startswith('%'):
             it['parcial'] = 0.0
             pct_pending.append(it)
         else:
-            it['cantidad'] = cantidad_acu(it['cantidad'], it['tipo'])
+            it['cantidad_neta'] = cantidad_acu(it['cantidad'], it['tipo'])
+            it['cantidad'] = cantidad_efectiva(it['cantidad'], it['desperdicio'],
+                                               it['tipo'])
             parcial = _rn(it['cantidad'] * (it['precio'] or 0), _DECIMALES_PPTO)
             it['parcial'] = parcial
             tipo = it['tipo'] if it['tipo'] in totales_tipo else 'MAT'
@@ -1809,7 +1906,7 @@ def acu_de_pool(conn, origen: str, ref_id: int) -> dict | None:
         if not cu:
             return None
         items = conn.execute(
-            "SELECT recurso_id, cuadrilla, cantidad, precio "
+            "SELECT recurso_id, cuadrilla, cantidad, precio, desperdicio "
             "FROM biblioteca_acu_items WHERE cu_id=?", (ref_id,)).fetchall()
         return {'rendimiento': cu['rendimiento'],
                 'costo_unitario': cu['costo_unitario'],
@@ -1820,7 +1917,7 @@ def acu_de_pool(conn, origen: str, ref_id: int) -> dict | None:
     if not p:
         return None
     items = conn.execute(
-        "SELECT recurso_id, cuadrilla, cantidad, precio, sub_partida_id "
+        "SELECT recurso_id, cuadrilla, cantidad, precio, sub_partida_id, desperdicio "
         "FROM acu_items WHERE partida_id=?", (ref_id,)).fetchall()
     return {'rendimiento': p['rendimiento'],
             'costo_unitario': p['precio_unitario'],
@@ -1864,10 +1961,10 @@ def copiar_items_acu(conn, partida_id: int, items, *, proyecto_id: int,
                 if not (r and str(r['unidad'] or '').strip().startswith('%')):
                     precio = 0.0
         conn.execute(
-            "INSERT INTO acu_items (partida_id, recurso_id, cuadrilla, cantidad, precio)"
-            " VALUES (?,?,?,?,?)",
+            "INSERT INTO acu_items (partida_id, recurso_id, cuadrilla, cantidad, precio,"
+            " desperdicio) VALUES (?,?,?,?,?,?)",
             (partida_id, rid, it.get('cuadrilla') or 0, it.get('cantidad') or 0,
-             precio))
+             precio, it.get('desperdicio') or 0))
         n += 1
     return n
 
@@ -2204,3 +2301,41 @@ def set_color_proyecto(proyecto_id: int, hex_color: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# ── Proveedor de los insumos (issue #60) ─────────────────────────────────────
+# Vive en `recursos.proveedor` (texto libre). Los listados de insumos no lo
+# traen en su SQL a propósito: se anota después con UNA consulta, así quien no
+# usa proveedores no paga nada y `get_insumos_*` no cambia de forma.
+
+def proveedores_de_recursos(conn, recurso_ids) -> dict[int, str]:
+    """{recurso_id: proveedor} solo de los que tienen uno."""
+    ids = sorted({int(i) for i in recurso_ids if i is not None})
+    out: dict[int, str] = {}
+    for k in range(0, len(ids), 500):
+        trozo = ids[k:k + 500]
+        for r in conn.execute(
+                "SELECT id, proveedor FROM recursos WHERE id IN (%s) "
+                "AND TRIM(COALESCE(proveedor,'')) != ''" % ','.join('?' * len(trozo)),
+                trozo):
+            out[r[0]] = r[1].strip()
+    return out
+
+
+def anotar_proveedores(conn, insumos: list[dict]) -> bool:
+    """Pone `proveedor` ('' si no tiene) en cada insumo de un listado de
+    `get_insumos_*`. Devuelve True si alguno tiene proveedor: los reportes
+    solo cambian entonces."""
+    prov = proveedores_de_recursos(conn, (i.get('recurso_id') for i in insumos))
+    for i in insumos:
+        i['proveedor'] = prov.get(i.get('recurso_id'), '')
+    return bool(prov)
+
+
+def proveedores_existentes(conn) -> list[str]:
+    """Los proveedores escritos en el catálogo, sin repetir (para autocompletar
+    y para el filtro)."""
+    return [r[0] for r in conn.execute(
+        "SELECT DISTINCT TRIM(proveedor) AS p FROM recursos "
+        "WHERE TRIM(COALESCE(proveedor,'')) != '' ORDER BY p COLLATE NOCASE")]
+

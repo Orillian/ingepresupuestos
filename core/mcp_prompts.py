@@ -5,6 +5,9 @@
 """Pedidos listos (prompts de MCP): el cliente los ofrece en su menú «/»."""
 from __future__ import annotations
 
+from core.prompts_ia import (formato_especificacion, formato_memoria,
+                             instrucciones_tdr, reglas_secuencia_obra)
+
 _REGLAS = (" Los números los calcula IngePresupuestos: no los inventes. Antes de "
            "escribir, usa dry_run: true (preview: true en set_formula), enséñame qué cambia y el total antes y "
            "después, y espera mi visto bueno.")
@@ -51,17 +54,75 @@ PROMPTS = {
         "pregúntalas: no las supongas. Cuando lo apruebe: create_project, "
         "add_items, set_metrado y set_footer."),
     "redactar_especificaciones": (
-        "Redactar especificaciones técnicas",
-        "Escribe las especificaciones de las partidas que no las tienen.",
+        "Especificaciones técnicas",
+        "Redacta las especificaciones de las partidas que no las tienen, con "
+        "el formato peruano de la app y los insumos de cada ACU.",
+        (("proyecto", "Proyecto (por nombre)", True),
+         ("titulo", "Título o capítulo (por nombre o ítem); sin él, todo el "
+                    "proyecto", False)),
+        "En el proyecto «{proyecto}» (alcance: {titulo}), redacta las "
+        "especificaciones técnicas de las partidas que no las tienen. Usa "
+        "project_info y get_memoria para el contexto de la obra, y list_items "
+        "para hallar el título. Luego UNA llamada a get_specs con "
+        "title_item_id (o item_ids) y only_missing: true trae, de cada "
+        "partida, su unidad, metrado, rendimiento y los insumos de su ACU por "
+        "tipo, incluidos los de sus sub-partidas; si responde next_offset, "
+        "pide la página siguiente. Los materiales y equipos del texto deben "
+        "ser los de ese ACU. Enséñame tres primero; tras mi visto bueno, "
+        "guárdalas con set_specs en lotes de hasta 30 y corrige las que "
+        "vuelvan con warnings. No toques las que ya tienen texto. Marca las "
+        "normas que yo deba verificar.\n\n"),
+    "memoria_descriptiva": (
+        "Memoria descriptiva",
+        "Redacta la memoria descriptiva con el formato de la app y los montos "
+        "del presupuesto.",
         (("proyecto", "Proyecto (por nombre)", True),),
-        "En el proyecto «{proyecto}», mira con get_specs qué partidas no tienen "
-        "especificación. Usa project_info, get_memoria y, de cada partida, "
-        "get_acu: los materiales, equipos y mano de obra del texto deben ser los "
-        "de su análisis. Secciones: descripción, materiales, proceso "
-        "constructivo, control de calidad, medición y forma de pago. Cita solo "
-        "normas de las que estés seguro y marca las que yo deba verificar. "
-        "Enséñame tres primero; tras mi visto bueno, sigue por grupos con "
-        "set_specs. No toques las que ya tienen texto."),
+        "Redacta la memoria descriptiva del proyecto «{proyecto}». Una sola "
+        "llamada a get_memoria trae el texto actual y el contexto: datos "
+        "generales, ubicación, plazo, modalidad, sub-presupuestos, títulos con "
+        "sus montos, el pie y las partidas principales. Todo monto que cites "
+        "debe salir de ese contexto, tal cual (el total en letras también); "
+        "las metas físicas, de las partidas y sus metrados. Lo que no esté, "
+        "«(por confirmar)»: no lo inventes. Enséñame el texto; guárdalo con "
+        "set_memoria cuando lo apruebe (replace: true solo si ya había uno) y "
+        "corrige lo que vuelva en warnings.\n\n"),
+    "cronograma_obra": (
+        "Cronograma de obra",
+        "Arma el cronograma (Gantt): duraciones y predecesoras con la "
+        "secuencia constructiva típica, dentro del plazo.",
+        (("proyecto", "Proyecto (por nombre)", True),),
+        "Arma el cronograma de obra del proyecto «{proyecto}». Una llamada a "
+        "get_schedule (pide más páginas con offset si total es mayor) trae "
+        "cada partida con su título, metrado, rendimiento, la duración "
+        "calculada ⌈metrado / rendimiento⌉ (computed_duration), lo ya "
+        "programado y el plazo del proyecto (term_days). Usa la duración "
+        "calculada salvo que no la haya o no tenga sentido (explícame cuáles "
+        "cambias). Decide las predecesoras con esta secuencia y dámelas por "
+        "item_id, nunca por número de fila. El fin NO debe pasar del plazo: "
+        "si no cabe, superpón tareas con predecesoras CC y desfase antes que "
+        "acortar duraciones, y dime qué partidas quedan en la ruta crítica. "
+        "Escribe todo en UNA llamada a set_schedule con dry_run: true, "
+        "enséñame programmed_days y los warnings (fuera de plazo, sin "
+        "duración, ciclos), y guárdalo solo cuando lo apruebe.\n\n"
+        "SECUENCIA CONSTRUCTIVA:\n"),
+    "requerimiento_tdr": (
+        "Requerimiento y TDR",
+        "Arma un requerimiento de obra con los insumos del proyecto y redacta "
+        "su TDR o especificaciones técnicas.",
+        (("proyecto", "Proyecto (por nombre)", True),
+         ("pedido", "Qué se pide: una categoría, insumos o «lo pendiente de "
+                    "cemento»…; sin él, revisa uno ya creado", False)),
+        "En el proyecto «{proyecto}» (Control de Obra; debe estar «En "
+        "ejecución»), pedido: {pedido}. Mira list_requirements (categorías y "
+        "lo ya pedido). Si hay que crear uno, propón categoría y líneas: "
+        "insumos de los ACU del proyecto (resource_id, de search_resources o "
+        "get_acu) o from_balance: true para lo pendiente de la categoría; "
+        "pruébalo con create_requirement y dry_run: true, enséñamelo y créalo "
+        "cuando lo apruebe. Luego get_requirement trae las líneas con precio, "
+        "el total en letras y el desglose del acero: redacta el documento con "
+        "estas reglas y guárdalo con set_requirement_tdr (replace: true solo "
+        "si ya había uno y lo apruebo). Usa exactamente los insumos, "
+        "cantidades y precios que trae; no inventes datos de la entidad.\n\n"),
     "armar_formula": (
         "Armar la fórmula polinómica",
         "Propone los monomios con sus índices y coeficientes.",
@@ -70,6 +131,18 @@ PROMPTS = {
         "usa set_formula con preview: true y explícame cada monomio, sus "
         "advertencias y los insumos sin índice. Guárdala solo cuando lo apruebe."),
 }
+
+
+#: Texto base compartido con la IA de la app (`core.prompts_ia`): se añade
+#: al final del pedido, sin copiarlo aquí.
+_BASE = {"redactar_especificaciones": formato_especificacion,
+         "memoria_descriptiva": formato_memoria,
+         "cronograma_obra": reglas_secuencia_obra,
+         "requerimiento_tdr": instrucciones_tdr}
+
+#: Valor de un argumento opcional que no se dio.
+_POR_DEFECTO = {"titulo": "todo el proyecto",
+                "pedido": "ninguno nuevo (revisa los que hay)"}
 
 
 def publicos() -> list[dict]:
@@ -89,8 +162,12 @@ def obtener(nombre, argumentos) -> dict:
         v = str(dados.get(a) or '').strip()[:2000]
         if req and not v:
             raise ValueError(f"falta «{a}»")
-        valores[a] = v or "el IngeTrazo abierto (source=ingetrazo)"
+        valores[a] = v or _POR_DEFECTO.get(
+            a, "el IngeTrazo abierto (source=ingetrazo)")
+    base = _BASE[nombre]() if nombre in _BASE else ""
     return {"description": desc, "messages": [{"role": "user", "content": {
-        "type": "text", "text": txt.format(**valores) + (
-            "" if nombre in ("revisar_presupuesto", "redactar_especificaciones")
+        "type": "text", "text": txt.format(**valores) + base + (
+            "" if nombre in ("revisar_presupuesto", "redactar_especificaciones",
+                             "memoria_descriptiva", "cronograma_obra",
+                             "requerimiento_tdr")
             else _REGLAS)}}]}

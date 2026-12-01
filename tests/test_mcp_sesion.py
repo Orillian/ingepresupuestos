@@ -86,7 +86,7 @@ def test_sesion_completa(app, tmp_path):
     ini = c.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
     assert ini["serverInfo"]["name"] == "ingepresupuestos"
     tools = {t["name"]: t for t in c.rpc("tools/list")["result"]["tools"]}
-    assert len(tools) == 45 and "run_python" not in tools
+    assert len(tools) == 57 and "run_python" not in tools
     assert all(t["inputSchema"]["additionalProperties"] is False
                for t in tools.values())
 
@@ -161,7 +161,7 @@ def test_el_script_suelto_tambien_sirve(app):
     c.cerrar()
 
 
-def test_argumentos_estrictos_y_mensajes(app):
+def test_argumentos_estrictos_y_mensajes(app, tmp_path):
     _b, env = app
     c = Cliente(env, [sys.executable, str(RAIZ / 'main.py'), '--mcp'])
     assert "no existe" in c.error("list_projects", sql="SELECT 1")
@@ -171,8 +171,10 @@ def test_argumentos_estrictos_y_mensajes(app):
     assert "no existe el proyecto" in c.error("totals", project_id=999999)
     assert "absoluta" in c.error("export_report", project_id=397,
                                  report="resumen", path="x.pdf")
+    # Absoluta en cualquier sistema: en Windows «/tmp/x.db» no lo es (sin
+    # unidad) y el error era «absoluta» en vez de «.pdf».
     assert ".pdf" in c.error("export_report", project_id=397,
-                             report="resumen", path="/tmp/x.db")
+                             report="resumen", path=str(tmp_path / "x.db"))
     r = c.rpc("inventado")
     assert r["error"]["code"] == -32601
     c.p.stdin.write("esto no es json\n")
@@ -207,8 +209,11 @@ def _mandar(puerto, datos: bytes) -> bytes:
 def test_registro_privado_y_token(app):
     base, _env = app
     a, reg = _registro(base)
-    assert stat.S_IMODE(a.stat().st_mode) == 0o600
-    assert stat.S_IMODE(a.parent.stat().st_mode) == 0o700
+    if sys.platform != 'win32':
+        # En Windows los modos POSIX no existen (stat da 0o666/0o777): ahí lo
+        # privado es la carpeta del perfil y lo que protege es el token.
+        assert stat.S_IMODE(a.stat().st_mode) == 0o600
+        assert stat.S_IMODE(a.parent.stat().st_mode) == 0o700
     req = {"id": 1, "instancia": reg["instancia"], "tool": "list_projects",
            "args": {}}
 
@@ -252,7 +257,7 @@ def test_mcp_no_importa_qt_ni_sqlite():
         capture_output=True, text=True, timeout=30)
     assert r.returncode == 0 and "PySide6" not in r.stderr
     assert "sqlite3" not in r.stderr
-    assert len(json.loads(r.stdout)["result"]["tools"]) == 45
+    assert len(json.loads(r.stdout)["result"]["tools"]) == 57
 
 
 def test_acepta_el_bom_de_powershell(tmp_path):
@@ -262,3 +267,45 @@ def test_acepta_el_bom_de_powershell(tmp_path):
         input=b'\xef\xbb\xbf{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
         capture_output=True, timeout=60, env=entorno)
     assert b'"result"' in r.stdout, (r.stdout, r.stderr)
+
+
+def test_especificaciones_de_un_titulo_en_una_llamada(app):
+    """Punta a punta con el seed: el pedido, una sola get_specs para todo el
+    título 04 con sus ACU. Los avisos de set_specs se prueban en
+    test_mcp_expediente."""
+    _base, env = app
+    c = Cliente(env, [sys.executable, str(RAIZ / 'main.py'), '--mcp'])
+    c.rpc("initialize", {"protocolVersion": "2025-06-18"})
+    p = c.rpc("prompts/get", {"name": "redactar_especificaciones",
+                              "arguments": {"proyecto": "Yanque"}})["result"]
+    assert "7. FORMA DE PAGO" in p["messages"][0]["content"]["text"]
+    titulo = next(x for x in c("list_items", project_id=397)["items"]
+                  if x["item"] == "04")
+    r = c("get_specs", project_id=397, title_item_id=titulo["item_id"])
+    assert r["total"] == len(r["items"]) > 1 and "next_offset" not in r
+    for x in r["items"]:
+        assert x["unit"] and "text" not in x and x["acu"]["MO"]
+        assert {"quantity", "performance"} <= set(x)
+    cim = next(x for x in r["items"] if x["item"] == "04.01.01")
+    assert {"HORMIGON", "GASOLINA"} <= {m["description"] for m in cim["acu"]["MAT"]}
+    c.cerrar()
+
+
+def test_despues_de_deshacer_un_proyecto_se_puede_seguir_escribiendo(app):
+    """Deshacer «crear proyecto» mientras Inicio calcula los totales dejaba
+    una conexión con la transacción a medias (la fila del caché violaba la
+    FK) y TODA escritura posterior salía «ocupado: la base de datos está en
+    uso» (29-11-2026). Va al final del archivo: necesita el estado que dejan
+    los demás."""
+    _base, env = app
+    c = Cliente(env, [sys.executable, str(RAIZ / 'main.py'), '--mcp'])
+    c.rpc("initialize", {"protocolVersion": "2025-06-18"})
+    for _ in range(2):
+        pid = c("create_project", name="Para deshacer")["project_id"]
+        assert c("undo_last")["undone"] == "create_project"
+    pid = c("create_project", name="Después del deshacer")["project_id"]
+    r = c("set_memoria", project_id=pid, text="1. GENERALIDADES\nTexto.")
+    assert "ocupado" not in json.dumps(r, ensure_ascii=False)
+    assert c("undo_last")["undone"] == "set_memoria"
+    assert c("undo_last")["undone"] == "create_project"
+    c.cerrar()

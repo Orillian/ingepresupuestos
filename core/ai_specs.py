@@ -66,6 +66,39 @@ def respuesta_cortada() -> bool:
     return bool(getattr(_local, 'cortada', False))
 
 
+# ── Tope de espera (#50) ───────────────────────────────────────────────────
+# Los SDK esperan por defecto 10 minutos y REINTENTAN dos veces: una consulta
+# que no avanza dejaba «Consultando IA…» media hora sin decir nada, y el
+# usuario creía que el botón no hacía nada. Cinco minutos alcanzan para la
+# lista de partidas más larga; la conexión, si no sale en 20 s, no va a salir.
+_TIMEOUT_IA = 300.0
+
+
+def _opciones_red() -> dict:
+    """timeout + max_retries para los clientes de openai, groq y anthropic."""
+    try:
+        import httpx
+        return {'timeout': httpx.Timeout(_TIMEOUT_IA, connect=20.0),
+                'max_retries': 1}
+    except Exception:
+        return {'timeout': _TIMEOUT_IA, 'max_retries': 1}
+
+
+def _es_timeout(e) -> bool:
+    n = type(e).__name__.lower()
+    m = str(e).lower()
+    return 'timeout' in n or 'timed out' in m or 'deadline' in m
+
+
+def _msg_timeout(nombre: str) -> str:
+    from utils.i18n import tr
+    _local.timeout = True
+    return tr("{nombre} no respondió en {min} minutos. Puede estar saturado o "
+              "la conexión es lenta: vuelve a intentarlo en un rato o elige "
+              "otro modelo en Configuración → Inteligencia artificial.").format(
+                  nombre=nombre, min=int(_TIMEOUT_IA // 60))
+
+
 def _texto_chat(response) -> str:
     """Texto de una respuesta tipo OpenAI, anotando por qué terminó. Los
     modelos razonadores pueden gastar todo el tope pensando y devolver
@@ -124,7 +157,7 @@ _GROQ_MODELO_DEFAULT = 'openai/gpt-oss-120b'
 def _llamar_groq(prompt: str, api_key: str, max_tokens: int):
     try:
         from groq import Groq
-        client = Groq(api_key=api_key)
+        client = Groq(api_key=api_key, **_opciones_red())
         modelo = get_config('groq_modelo', _GROQ_MODELO_DEFAULT)
         try:
             response = client.chat.completions.create(
@@ -151,6 +184,8 @@ def _llamar_groq(prompt: str, api_key: str, max_tokens: int):
             raise
     except Exception as e:
         err = str(e)
+        if _es_timeout(e):
+            return None, _msg_timeout('Groq')
         if 'authentication' in err.lower() or 'invalid' in err.lower():
             return None, 'Clave Groq incorrecta. Verifica en Configuración.'
         if 'rate' in err.lower():
@@ -161,7 +196,7 @@ def _llamar_groq(prompt: str, api_key: str, max_tokens: int):
 def _llamar_anthropic(prompt: str, api_key: str, max_tokens: int):
     try:
         import anthropic
-        client  = anthropic.Anthropic(api_key=api_key)
+        client  = anthropic.Anthropic(api_key=api_key, **_opciones_red())
         modelo  = get_config('anthropic_modelo', 'claude-haiku-4-5-20251001')
         message = client.messages.create(
             model=modelo, max_tokens=max_tokens,
@@ -172,6 +207,8 @@ def _llamar_anthropic(prompt: str, api_key: str, max_tokens: int):
         return ''.join(getattr(b, 'text', '') or '' for b in message.content), None
     except Exception as e:
         err = str(e)
+        if _es_timeout(e):
+            return None, _msg_timeout('Anthropic')
         if 'authentication' in err.lower():
             return None, 'Clave Anthropic incorrecta. Verifica en Configuración.'
         if 'rate' in err.lower():
@@ -182,7 +219,7 @@ def _llamar_anthropic(prompt: str, api_key: str, max_tokens: int):
 def _llamar_openai(prompt: str, api_key: str, max_tokens: int):
     try:
         from openai import OpenAI
-        client   = OpenAI(api_key=api_key)
+        client   = OpenAI(api_key=api_key, **_opciones_red())
         modelo   = get_config('openai_modelo', 'gpt-4o-mini')
         response = client.chat.completions.create(
             model=modelo, max_tokens=max_tokens,
@@ -191,6 +228,8 @@ def _llamar_openai(prompt: str, api_key: str, max_tokens: int):
         return _texto_chat(response), None
     except Exception as e:
         err = str(e)
+        if _es_timeout(e):
+            return None, _msg_timeout('OpenAI')
         if 'authentication' in err.lower() or 'incorrect' in err.lower():
             return None, 'Clave OpenAI incorrecta. Verifica en Configuración.'
         if 'rate' in err.lower() or 'quota' in err.lower():
@@ -236,7 +275,8 @@ def _openrouter_free_del_catalogo() -> str | None:
 def _llamar_openrouter(prompt: str, api_key: str, max_tokens: int):
     try:
         from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url='https://openrouter.ai/api/v1')
+        client = OpenAI(api_key=api_key, base_url='https://openrouter.ai/api/v1',
+                        **_opciones_red())
         modelo = get_config('openrouter_modelo', _OPENROUTER_MODELO_DEFAULT)
 
         def _completar(mid):
@@ -278,6 +318,8 @@ def _llamar_openrouter(prompt: str, api_key: str, max_tokens: int):
                       'Actualizar lista» en Configuración para escoger uno.')
     except Exception as e:
         err = str(e)
+        if _es_timeout(e):
+            return None, _msg_timeout('OpenRouter')
         if 'authentication' in err.lower() or 'invalid' in err.lower() or '401' in err:
             return None, 'Clave OpenRouter incorrecta. Verifica en Configuración.'
         if '404' in err or 'No endpoints found' in err:
@@ -295,7 +337,8 @@ def _llamar_deepseek(prompt: str, api_key: str, max_tokens: int):
     del panel: V4-Flash cuesta centavos por millón de tokens."""
     try:
         from openai import OpenAI
-        client   = OpenAI(api_key=api_key, base_url='https://api.deepseek.com')
+        client   = OpenAI(api_key=api_key, base_url='https://api.deepseek.com',
+                          **_opciones_red())
         modelo   = get_config('deepseek_modelo', 'deepseek-v4-flash')
         response = client.chat.completions.create(
             model=modelo, max_tokens=max_tokens,
@@ -304,6 +347,8 @@ def _llamar_deepseek(prompt: str, api_key: str, max_tokens: int):
         return _texto_chat(response), None
     except Exception as e:
         err = str(e)
+        if _es_timeout(e):
+            return None, _msg_timeout('DeepSeek')
         if 'authentication' in err.lower() or '401' in err:
             return None, 'Clave DeepSeek incorrecta. Verifica en Configuración.'
         if 'insufficient' in err.lower() or 'balance' in err.lower() or '402' in err:
@@ -327,7 +372,8 @@ def _llamar_qwen(prompt: str, api_key: str, max_tokens: int):
         from openai import OpenAI
         client   = OpenAI(
             api_key=api_key,
-            base_url='https://dashscope-intl.aliyuncs.com/compatible-mode/v1')
+            base_url='https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+            **_opciones_red())
         modelo   = get_config('qwen_modelo', 'qwen3.6-flash')
         response = client.chat.completions.create(
             model=modelo, max_tokens=max_tokens,
@@ -336,6 +382,8 @@ def _llamar_qwen(prompt: str, api_key: str, max_tokens: int):
         return _texto_chat(response), None
     except Exception as e:
         err = str(e)
+        if _es_timeout(e):
+            return None, _msg_timeout('Qwen')
         if 'authentication' in err.lower() or 'invalid' in err.lower() or '401' in err:
             return None, ('Clave Qwen incorrecta. Ojo: debe ser del endpoint '
                           'INTERNACIONAL de Alibaba Cloud Model Studio (una '
@@ -429,12 +477,26 @@ def _texto_gemini(resp):
     return resp.text
 
 
+def _cliente_gemini(genai, types, api_key: str):
+    """Cliente con tope de espera (en milisegundos para este SDK)."""
+    try:
+        return genai.Client(api_key=api_key, http_options=types.HttpOptions(
+            timeout=int(_TIMEOUT_IA * 1000)))
+    except Exception:
+        return genai.Client(api_key=api_key)
+
+
+# Si el modelo elegido no tiene cuota gratuita (429 «limit: 0», típico de
+# gemini-2.0-flash con claves nuevas, #50), se prueba este antes de rendirse.
+_GEMINI_CON_CUOTA = 'gemini-2.5-flash'
+
+
 def _llamar_gemini(prompt: str, api_key: str, max_tokens: int):
     try:
         from google import genai
         from google.genai import types
         modelo = get_config('gemini_modelo', 'gemini-2.5-flash') or 'gemini-2.5-flash'
-        client = genai.Client(api_key=api_key)
+        client = _cliente_gemini(genai, types, api_key)
         # Los modelos «2.5» son de razonamiento (thinking): gastan tokens
         # «pensando» antes de responder y, con un max_output_tokens acotado, se
         # quedan sin presupuesto para el texto → respuestas cortadas (2 líneas).
@@ -500,19 +562,37 @@ def _llamar_gemini(prompt: str, api_key: str, max_tokens: int):
                     except Exception:
                         pass
                     return _texto_gemini(resp), None
+            if '429' in em and 'limit: 0' in em and modelo != _GEMINI_CON_CUOTA:
+                resp = client.models.generate_content(
+                    model=_GEMINI_CON_CUOTA, contents=prompt, config=cfg)
+                try:
+                    set_config('gemini_modelo', _GEMINI_CON_CUOTA)
+                except Exception:
+                    pass
+                return _texto_gemini(resp), None
             raise
     except Exception as e:
         err = str(e)
+        if _es_timeout(e):
+            return None, _msg_timeout('Gemini')
         if 'api_key' in err.lower() or 'api key' in err.lower():
             return None, f'Clave Gemini incorrecta. Verifica en Configuración.\nDetalle: {err}'
         if '429' in err and 'limit: 0' in err:
-            return None, (
-                f'El modelo «{modelo}» no tiene cuota gratuita para esta clave '
-                '(cuota = 0).\n'
-                '• Prueba el modelo «gemini-2.5-flash» (sí tiene free tier).\n'
-                '• Y verifica que la clave sea de aistudio.google.com/app/apikey '
-                '(las de Google Cloud Console vienen con cuota 0).'
-            )
+            from utils.i18n import tr
+            if modelo == _GEMINI_CON_CUOTA:
+                cabeza = tr("Google no da cuota gratuita a esta clave (cuota = 0) "
+                            "con el modelo «{modelo}».").format(modelo=modelo)
+            else:
+                cabeza = tr("Google no da cuota gratuita a esta clave (cuota = 0) "
+                            "con el modelo «{modelo}», y tampoco con «{otro}», que "
+                            "se probó solo.").format(modelo=modelo,
+                                                     otro=_GEMINI_CON_CUOTA)
+            return None, cabeza + "\n" + tr(
+                "• Casi siempre es la clave: créala en "
+                "aistudio.google.com/app/apikey (las de Google Cloud Console "
+                "vienen con cuota 0).\n"
+                "• O elige «gemini-2.5-flash-lite» en Configuración → "
+                "Inteligencia artificial.")
         if '429' in err or 'RESOURCE_EXHAUSTED' in err:
             return None, f'Límite Gemini alcanzado. Intenta en unos minutos.\nDetalle: {err}'
         if '503' in err or 'UNAVAILABLE' in err or 'high demand' in err:
@@ -539,6 +619,7 @@ def _llamar_ia(prompt: str, api_key: str, max_tokens: int = 1500):
     usuario ya tenía) y los que hacen re.search(texto) morían con TypeError.
     """
     _local.cortada = False
+    _local.timeout = False
     proveedor = _proveedor_activo()
     if proveedor == 'ollama':
         texto, error = _llamar_ollama(prompt, max_tokens)
@@ -640,6 +721,7 @@ def probar_conexion(api_key: str = '', ia_proveedor: str = '') -> tuple[bool, st
 
 def generar_spec_partida(partida_id: int, prompt_extra: str = None):
     """Genera especificación técnica para una partida."""
+    from core.prompts_ia import formato_especificacion
     ia_proveedor = get_config('ia_proveedor', '')
     api_key      = get_config('api_key', '')
     if not api_key and ia_proveedor != 'ollama':
@@ -650,13 +732,11 @@ def generar_spec_partida(partida_id: int, prompt_extra: str = None):
     proyecto = conn.execute(
         'SELECT * FROM proyectos WHERE id=?', (partida['proyecto_id'],)
     ).fetchone()
-    acu_items = conn.execute(
-        """SELECT ai.*, r.codigo, COALESCE((SELECT sp.descripcion FROM partidas sp WHERE sp.id=ai.sub_partida_id), r.descripcion) as rec_desc, r.tipo,
-                  r.unidad as rec_unidad, COALESCE(ai.precio, r.precio, 0) as precio
-           FROM acu_items ai JOIN recursos r ON r.id=ai.recurso_id
-           WHERE ai.partida_id=?""",
-        (partida_id,)
-    ).fetchall()
+    # Sub-partidas abiertas en sus insumos: lo mismo que ve el MCP
+    # (get_specs) y contra lo que avisa set_specs.
+    from core.database import get_acu_hojas
+    acu_items = [dict(it, rec_desc=it['descripcion'], rec_unidad=it['unidad'])
+                 for it in get_acu_hojas(conn, partida_id)]
     conn.close()
 
     mo_lines, mat_lines, eq_lines = [], [], []
@@ -722,17 +802,7 @@ PRECIO UNITARIO: S/ {(partida['precio_unitario'] or 0):.2f}
 ANÁLISIS DE COSTOS UNITARIOS (recursos utilizados):
 {acu_texto if acu_texto else 'Sin análisis de costos cargado.'}
 
-Redacta las especificaciones técnicas completas con las siguientes secciones:
-1. DESCRIPCIÓN
-2. MATERIALES (con normas técnicas NTP/ASTM aplicables)
-3. PROCESO CONSTRUCTIVO
-4. CONTROL DE CALIDAD
-5. MEDICIÓN Y FORMA DE PAGO
-
-Si el CONTEXTO DE LA OBRA indica condiciones especiales (gran altitud, clima frío/lluvioso, suelo agresivo o de baja capacidad, zona sísmica alta, difícil acceso, falta de servicios…), refléjalas concretamente en MATERIALES, PROCESO CONSTRUCTIVO y CONTROL DE CALIDAD (p. ej. curado y protección contra heladas en altura, aditivos, tiempos de transporte, etc.).
-IMPORTANTE: NO incluyas ningún título ni encabezado al inicio del texto. Comienza directamente con "1. DESCRIPCIÓN".
-El texto debe ser formal, técnico y ajustado a la normativa peruana (RNE, normas ASTM/NTP).
-Máximo 600 palabras. No uses markdown, usa texto plano con las secciones en MAYÚSCULAS.
+{formato_especificacion()}
 {f"INSTRUCCIONES ADICIONALES DEL USUARIO: {prompt_extra}" if prompt_extra and prompt_extra.strip() else ""}"""
 
     # Fichas técnicas adjuntas a la partida: sus datos reales (norma, tipo,
@@ -822,6 +892,7 @@ def generar_memoria_descriptiva(proyecto_id: int, prompt_extra: str = None,
         return None, 'No hay clave API configurada. Ve a Configuración y añade tu clave.'
 
     from core.database import calcular_totales
+    from core.prompts_ia import formato_memoria
 
     conn = get_db()
     proyecto = conn.execute('SELECT * FROM proyectos WHERE id=?', (proyecto_id,)).fetchone()
@@ -911,24 +982,7 @@ DATOS DEL PROYECTO:
 PRESUPUESTO (calculado por el sistema):
 {pres_txt}
 {geo_txt}{datos_txt}{bloque_notas}
-Estructura OBLIGATORIA (desarrolla las 10 secciones, numeradas):
-1. NOMBRE DEL PROYECTO (nombre en mayúsculas, CUI si aplica, tipo de intervención)
-2. ANTECEDENTES (contexto del problema, infraestructura existente, justificación de la necesidad/urgencia, marco normativo si es emergencia)
-3. JUSTIFICACIÓN (3.1 Social, 3.2 Técnica con normas NTP/ASTM, 3.3 Económica con relación beneficio/costo)
-4. LOCALIZACIÓN DEL PROYECTO (departamento, provincia, distrito, localidad; altitud y zona; coordenadas UTM referenciales si se conocen)
-5. VÍAS DE COMUNICACIÓN (rutas desde la capital regional, distancias, tiempos, estado de las vías)
-6. OBJETIVOS GENERALES Y ESPECÍFICOS (6.1 objetivo general; 6.2 entre 8 y 12 objetivos específicos numerados y medibles)
-7. METAS DEL PROYECTO (7.1 metas físicas con cantidades y unidades a partir de los componentes; 7.2 metas sociales)
-8. PRESUPUESTO DEL PROYECTO (reproduce el RESUMEN DE COSTOS entregado tal cual —con todos sus rubros y el PRESUPUESTO TOTAL— y escribe el monto total EN LETRAS tal como aparece en la línea «SON: …»; agrega el costo por beneficiario si hay datos)
-9. PLAZO DE EJECUCIÓN (plazo total en días calendario, fases, justificación del plazo)
-10. MODALIDAD DE EJECUCIÓN PRESUPUESTARIA (modalidad, marco legal aplicable, justificación, financiamiento)
-
-CONSIDERACIONES:
-- Lenguaje técnico-profesional, formal, tercera persona impersonal.
-- Cita normas técnicas peruanas (NTP, RNE) y ASTM cuando corresponda. Adapta el marco normativo al TIPO DE INTERVENCIÓN indicado: para «Proyecto de inversión» o «IOARR» menciona el DL N° 1252 (Invierte.pe), el CUI y la Ley N° 30225; para «Ficha de emergencia» menciona la Ley N° 29664 (SINAGERD) y el DS de emergencia (sin CUI); para «Mantenimiento» trátalo como ACTIVIDAD de mantenimiento (sin CUI, sin Invierte.pe).
-- Si los ANTECEDENTES indican condiciones especiales (altitud, clima, suelo, acceso, sismo), refléjalas en la justificación técnica y el plazo.
-- Datos específicos y cuantificados; evita generalidades.
-- SALIDA EN TEXTO PLANO (sin markdown, sin #, sin asteriscos). Títulos de sección en MAYÚSCULAS y numerados. NO incluyas un título «MEMORIA DESCRIPTIVA» al inicio (el reporte ya lo agrega): comienza directamente con «1. NOMBRE DEL PROYECTO».
+{formato_memoria()}
 {f"INSTRUCCIONES ADICIONALES DEL USUARIO: {prompt_extra}" if prompt_extra and prompt_extra.strip() else ""}"""
 
     texto, error = _llamar_ia(prompt, api_key, max_tokens=4000)
@@ -2601,12 +2655,24 @@ def _llamar_partidas(prompt: str, api_key: str) -> tuple:
     tope = 4000 if _proveedor_activo() in ('groq', 'ollama') else 8000
     partidas, vistos = [], set()
     pregunta, cortada = prompt, False
+    msg_razona = tr("La respuesta de la IA se cortó antes de entregar la lista: "
+                    "el modelo gasta todo el espacio en razonar. Elige en "
+                    "Configuración → Inteligencia artificial un modelo sin "
+                    "razonamiento (por ejemplo uno «flash») y vuelve a "
+                    "intentarlo.")
     for intento in range(3):
         text, err = _llamar_ia(pregunta, api_key, max_tokens=tope)
         cortada = respuesta_cortada()
         if err and not cortada:
             if partidas:                 # la 1.ª tanda ya sirve: no perderla
                 break
+            if intento:
+                # La 1.ª se fue entera en razonar y la de más espacio falló
+                # (p. ej. el proveedor no acepta un tope tan alto).
+                return None, msg_razona + "\n\n" + tr(
+                    "Detalle: {err}").format(err=err), ''
+            if getattr(_local, 'timeout', False):
+                return None, err, ''     # ya dice qué pasó y qué hacer
             return None, f"Error IA: {err}", ''
         nuevas = [p for p in leer_partidas_json(text or '')
                   if p['item'] not in vistos]
@@ -2637,11 +2703,7 @@ def _llamar_partidas(prompt: str, api_key: str) -> tuple:
         else:
             tope *= 2                    # todo se fue en razonar: más espacio
     if not partidas:
-        return None, tr("La respuesta de la IA se cortó antes de entregar la lista: "
-                      "el modelo gasta todo el espacio en razonar. Elige en "
-                      "Configuración → Inteligencia artificial un modelo sin "
-                      "razonamiento (por ejemplo uno «flash») y vuelve a "
-                      "intentarlo."), ''
+        return None, msg_razona, ''
     return partidas, None, tr(
         "La respuesta de la IA llegó incompleta: se muestran las {n} partidas "
         "recibidas. Revisa si falta algún capítulo al final.")
@@ -2664,7 +2726,13 @@ def sugerir_partidas_ia(proyecto_id: int, avisos: list | None = None) -> tuple:
     + modalidad del proyecto. Retorna (lista, error). Si la
     respuesta llegó incompleta, lo explica en `avisos` (lista del llamador)."""
     from core.paises import pais_actual, perfil
+    from utils.i18n import tr
     api_key = get_config('api_key', '')
+    # Sin clave se avisa YA: antes se armaba primero el RAG (cargar el modelo
+    # de embeddings y recorrer la biblioteca, hasta un minuto) para acabar en
+    # el mismo error, y la ventana se quedaba en «Consultando IA…».
+    if not api_key and _proveedor_activo() != 'ollama':
+        return None, "Error IA: " + tr("No hay clave API configurada.")
     conn = get_db()
     proy = conn.execute(
         "SELECT * FROM proyectos WHERE id=?", (proyecto_id,)
