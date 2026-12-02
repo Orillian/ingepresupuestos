@@ -138,13 +138,18 @@ class _ReportCard(QPushButton):
         col = QVBoxLayout()
         col.setSpacing(2)
         col.setContentsMargins(0, 0, 0, 0)
-        self._lbl_t = QLabel(tr(titulo))
+        # Título en una línea y descripción en dos, con «…» si no caben: con
+        # QLabel a secas «Desagregado del Pie de Presupuesto» se salía de la
+        # tarjeta y la tercera línea de la descripción quedaba cortada por
+        # el alto fijo. El texto entero va en el tooltip de la tarjeta.
+        from widgets.label_elidido import LabelElidido
+        self._lbl_t = LabelElidido(tr(titulo), tooltip=False)
         self._lbl_t.setStyleSheet(f"color:{SLATE_900}; font-size:13px; font-weight:600;")
-        self._lbl_d = QLabel(tr(descripcion))
+        self._lbl_d = LabelElidido(tr(descripcion), lineas=2, tooltip=False)
         self._lbl_d.setStyleSheet(f"color:{SLATE_500}; font-size:11px;")
-        self._lbl_d.setWordWrap(True)
+        self._lbl_d.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         col.addWidget(self._lbl_t)
-        col.addWidget(self._lbl_d)
+        col.addWidget(self._lbl_d, stretch=1)
         hl.addLayout(col, stretch=1)
 
         self._press_pos: QPoint | None = None
@@ -152,7 +157,8 @@ class _ReportCard(QPushButton):
         # Pista de descubrimiento: la tarjeta se puede arrastrar para
         # reordenar (y ese orden gobierna el Reporte Completo).
         from utils.tooltip import set_tooltip
-        set_tooltip(self, tr("Clic para ver el reporte.") + "\n↕ "
+        set_tooltip(self, tr(titulo) + "\n" + tr(descripcion) + "\n\n"
+                    + tr("Clic para ver el reporte.") + "\n↕ "
                     + tr("Arrastra para cambiar el orden — también define "
                          "el orden de las secciones del Reporte Completo."))
 
@@ -432,10 +438,12 @@ class _TrabajoCompleto:
     (Gantt, Curva S) solo se cuenta dibujándola. Así que se cuentan primero
     todas las 'maquetado' y los divisores, y luego las 'dibujado' con el N
     del momento. Las 'maquetado' se dibujan:
-    - en cuanto ya no queda ninguna 'maquetado' por contar: el N que falta
-      es el de las 'dibujado' (1 hoja, o lo que salieron la última vez:
-      `recordadas`), así que casi siempre es el final;
-    - con `provisional` (la vista previa del Centro), además, las que se
+    - sin `provisional` (Ctrl+P, imprimir, packs), al final, con el N ya
+      sabido: una sola vez;
+    - con `provisional` (la vista previa del Centro), en cuanto ya no queda
+      ninguna 'maquetado' por contar: el N que falta es el de las 'dibujado'
+      (1 hoja, o lo que salieron la última vez: `recordadas`), así que casi
+      siempre es el final; y además las que se
       terminan de contar en los primeros `PROVISIONAL_S` segundos (y siempre
       la primera), con un «de N» provisional: para que la vista previa tenga
       algo que mostrar enseguida.
@@ -555,11 +563,16 @@ class _TrabajoCompleto:
             elif self._por_contar < len(self._orden):
                 self._contar_pieza(self._orden[self._por_contar])
                 self._por_contar += 1
-                if self._diferidas and not self._quedan_maquetado():
+                # Sin vista previa que llenar, lo maquetado espera a que el
+                # Gantt y la Curva S digan sus hojas: dibujarlo antes, con un
+                # N estimado, obligaba a redibujarlo entero si no acertaba.
+                if (self.provisional and self._diferidas
+                        and not self._quedan_maquetado()):
                     self._dibujar.extend(self._diferidas)
                     self._diferidas = []
             elif not self._final:
                 self._final = True
+                self._diferidas = []           # las dibuja el bucle de abajo
                 total = self.total_estimado()          # ya es el exacto
                 for i, p in enumerate(self.piezas):
                     if p['tipo'] == 'divisor' or (self.rutas[i] is None
@@ -640,6 +653,40 @@ class _TrabajoCompleto:
 
 
 # ── Vista principal anclada ──────────────────────────────────────────────────
+
+
+class _BarraDesplazable(QScrollArea):
+    """La barra de exportar se desplaza de lado si no cabe, en vez de
+    aplastar los botones uno encima del otro. La barra de desplazamiento
+    solo ocupa alto cuando hace falta."""
+
+    def __init__(self, barra: QWidget):
+        super().__init__()
+        self._barra = barra
+        self.setWidget(barra)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.horizontalScrollBar().setStyleSheet(
+            "QScrollBar:horizontal { height:6px; background:transparent; }"
+            "QScrollBar::handle:horizontal { background:#C9D3DC;"
+            " border-radius:3px; min-width:30px; }"
+            "QScrollBar::add-line, QScrollBar::sub-line { width:0; }")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._ajustar_alto()
+
+    def _ajustar_alto(self):
+        extra = 6 if self._barra.minimumSizeHint().width() > self.viewport().width() else 0
+        self.setFixedHeight(self._barra.height() + extra
+                            if self._barra.height() > 0 else 60 + extra)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._ajustar_alto()
+
+    def minimumSizeHint(self):
+        return QSize(0, self.height())
 
 class ReportesView(QWidget):
     """Centro de Reportes anclado al stack del proyecto.
@@ -726,7 +773,7 @@ class ReportesView(QWidget):
         body_w.setLayout(body)
         root.addWidget(body_w, stretch=1)
 
-        root.addWidget(self._build_actionbar())
+        root.addWidget(_BarraDesplazable(self._build_actionbar()))
 
     def _build_topbar(self) -> QWidget:
         bar = QFrame()
@@ -854,8 +901,10 @@ class ReportesView(QWidget):
         sl.setContentsMargins(14, 0, 14, 0)
         sl.setSpacing(8)
 
-        self._lbl_titulo = QLabel(tr("Vista previa"))
+        from widgets.label_elidido import LabelElidido
+        self._lbl_titulo = LabelElidido(tr("Vista previa"))
         self._lbl_titulo.setStyleSheet(f"color:{SLATE_900}; font-size:13px; font-weight:600;")
+        self._lbl_titulo.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         sl.addWidget(self._lbl_titulo)
         self._build_selector_sub(sl)
 
@@ -1217,6 +1266,16 @@ class ReportesView(QWidget):
             f"  color:{ORANGE_DARK}; }}"
         )
         btn_fmt.clicked.connect(self._abrir_editor_formato)
+        # Ancho medido con la fuente del QSS (12 px, 500) + icono, padding y
+        # borde: con la escala al 200 % el sizeHint quedaba corto y el texto
+        # salía «Configurar format» sin «…» (ronda visual 3.2.10).
+        from PySide6.QtGui import QFont, QFontMetrics
+        _f = QFont(btn_fmt.font())
+        _f.setPixelSize(12)
+        _f.setWeight(QFont.Weight.Medium)
+        btn_fmt.setMinimumWidth(max(
+            btn_fmt.sizeHint().width(),
+            QFontMetrics(_f).horizontalAdvance(btn_fmt.text()) + 18 + 8 + 28 + 2 + 10))
         hl.addWidget(btn_fmt)
 
         # Tema de los reportes (complementos de aspecto)
@@ -1243,7 +1302,9 @@ class ReportesView(QWidget):
             b = QPushButton(text)
             b.setCursor(Qt.PointingHandCursor)
             b.setFixedHeight(38)
-            b.setMinimumWidth(140)
+            # 140 fijos sumaban 1800 px con todos los botones: a 1366 al
+            # 160 % la barra se aplastaba y montaba «Tema» sobre «Configurar
+            # formato…» (ronda visual 3.2.10). Ahora el ancho es el del texto.
             if primary:
                 from utils.theme import BTN_PRIMARY_SS
                 b.setStyleSheet(BTN_PRIMARY_SS)
@@ -1255,6 +1316,8 @@ class ReportesView(QWidget):
                     f"QPushButton:hover {{ background:{SILVER_100}; border-color:{ORANGE};"
                     f"  color:{ORANGE_DARK}; }}"
                 )
+            b.ensurePolished()
+            b.setMinimumWidth(max(72, b.sizeHint().width()))
             b.clicked.connect(lambda _=False, h=handler: self._con_aviso_precios(h))
             return b
 

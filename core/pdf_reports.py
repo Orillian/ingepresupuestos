@@ -560,6 +560,20 @@ def _fmt(v, dec=2) -> str:
     return fmt_doc(n, dec)
 
 
+def _fmt_conteo(v) -> str:
+    """Conteo de la planilla de acero (N° estr., veces, N° elem.): vacío si no hay dato (como
+    la celda en pantalla; el 0 sí se ve) y sin decimales de relleno, con los
+    que hagan falta (hasta 4) para que el parcial cuadre."""
+    if v is None or v == '':
+        return ''
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return ''
+    dec = next((d for d in range(5) if abs(round(n, d) - n) < 1e-9), 4)
+    return fmt_doc(n, dec)
+
+
 def _fmt_cuadrilla(it: dict) -> str:
     """Cuadrilla de una fila de ACU: número a 4 decimales o vacío si esa fila
     no lleva cuadrilla (ver `core.database.cuadrilla_reporte`)."""
@@ -1679,11 +1693,14 @@ def _html_acus(pid: int, proy: dict, items: list) -> str:
 
 
 @con_moneda_del_proyecto
-def _html_metrados(pid: int, proy: dict, items: list) -> str:
+def _html_metrados(pid: int, proy: dict, items: list, solo_acero: bool = False) -> str:
+    """Hoja de metrados — detalle por partida con metrados_detalle / acero_detalle.
+
+    `solo_acero`: la Planilla de Acero (lo que imprime la pestaña Acero de la
+    Hoja de Metrados): solo las partidas con detalle de acero."""
     o, od, _os = _brand_colors()
-    """Hoja de metrados — detalle por partida con metrados_detalle / acero_detalle."""
     conn = get_db()
-    parts = ['<h2>Hoja de Metrados</h2>']
+    parts = ['<h2>Planilla de Acero</h2>' if solo_acero else '<h2>Hoja de Metrados</h2>']
 
     # Con varios sub-presupuestos, cada bloque abre con su nombre para no
     # leer decenas de planillas seguidas sin saber a cuál pertenecen.
@@ -1714,6 +1731,8 @@ def _html_metrados(pid: int, proy: dict, items: list) -> str:
 
         # Mostrar la partida si tiene planilla, acero, O metrado directo (manual)
         if not detalles and not aceros and not (p.get('metrado') or 0):
+            continue
+        if solo_acero and not aceros:
             continue
         cnt += 1
 
@@ -1750,16 +1769,19 @@ def _html_metrados(pid: int, proy: dict, items: list) -> str:
                     f'<tr class="{cls}">'
                     f'<td>{escape(a.get("descripcion") or "")}</td>'
                     f'<td class="c">{escape(a.get("diametro") or "")}</td>'
-                    f'<td class="r">{_fmt(a.get("n_veces"), 0)}</td>'
-                    f'<td class="r">{_fmt(a.get("n_elementos"), 0)}</td>'
-                    f'<td class="r">{_fmt(a.get("longitud"), 4)}</td>'
-                    f'<td class="r">{_fmt(a.get("kg_ml"), 4)}</td>'
+                    f'<td class="r">{_fmt_conteo(a.get("n_estructuras"))}</td>'
+                    # Factor sin dato = celda vacía, como en la planilla:
+                    # un «0» impreso hacía que el parcial no cuadrara.
+                    f'<td class="r">{_fmt_conteo(a.get("n_veces"))}</td>'
+                    f'<td class="r">{_fmt_conteo(a.get("n_elementos"))}</td>'
+                    f'<td class="r">{"" if a.get("longitud") is None else _fmt(a.get("longitud"), 4)}</td>'
+                    f'<td class="r">{"" if a.get("kg_ml") is None else _fmt(a.get("kg_ml"), 4)}</td>'
                     f'<td class="r">{_fmt(parcial, 4)}</td>'
                     f'</tr>'
                 )
             rows.append(
                 f'<tr style="background:white;border-top:1pt solid {SLATE_700}">'
-                f'<td colspan="6" class="r" style="font-weight:700;color:{od}">Total acero (kg)</td>'
+                f'<td colspan="7" class="r" style="font-weight:700;color:{od}">Total acero (kg)</td>'
                 f'<td class="r" style="font-weight:700;color:{od}">{_fmt(total_kg, 4)}</td>'
                 f'</tr>'
             )
@@ -1770,10 +1792,13 @@ def _html_metrados(pid: int, proy: dict, items: list) -> str:
             data_table = (
                 '<table class="data" width="100%">'
                 '<thead><tr>'
-                '<th width="25%">Descripción</th>'
-                '<th width="11%" align="center">Ø</th>'
-                '<th width="12%" align="right">Veces</th>'
-                '<th width="12%" align="right">N° elem.</th>'
+                # N° estr. (n_estructuras) faltaba y el parcial no cuadraba
+                # con las columnas impresas (caza de bugs 3.2.8).
+                '<th width="21%">Descripción</th>'
+                '<th width="9%" align="center">Ø</th>'
+                '<th width="10%" align="right">N° estr.</th>'
+                '<th width="10%" align="right">Veces</th>'
+                '<th width="10%" align="right">N° elem.</th>'
                 '<th width="13%" align="right">Longitud</th>'
                 '<th width="12%" align="right">kg/m</th>'
                 '<th width="15%" align="right">Parcial</th>'
@@ -1845,7 +1870,9 @@ def _html_metrados(pid: int, proy: dict, items: list) -> str:
         )
 
     if cnt == 0:
-        parts.append('<p style="color:#888;font-style:italic">No hay partidas con detalle de metrados.</p>')
+        parts.append('<p style="color:#888;font-style:italic">'
+                     + ('No hay partidas con planilla de acero.' if solo_acero
+                        else 'No hay partidas con detalle de metrados.') + '</p>')
 
     conn.close()
     return "\n".join(parts)
@@ -1867,7 +1894,11 @@ def _procesar_cuerpo_html_spec(spec: str) -> str:
             tag = match.group(1)
             attrs = match.group(2) or ''
             m_align = re.search(r'\balign\s*=\s*"([^"]+)"', attrs, re.IGNORECASE)
-            ya_alineado = m_align and m_align.group(1).lower() in ('center', 'right')
+            # `align="left"` es la izquierda que eligió el usuario en el
+            # editor (`proyecto_view._html_del_editor`): se respeta. El
+            # `text-align:left` de estilo (títulos de `a_html`) se justifica
+            # como siempre.
+            ya_alineado = m_align and m_align.group(1).lower() in ('center', 'right', 'left')
             if 'style="' in attrs.lower():
                 def _fix_style(sm):
                     s = _strip_text_align(sm.group(1))
@@ -1991,7 +2022,11 @@ def _chunk_especificacion_partida(p: dict, spec: str) -> str:
             tag = match.group(1)
             attrs = match.group(2) or ''
             m_align = re.search(r'\balign\s*=\s*"([^"]+)"', attrs, re.IGNORECASE)
-            ya_alineado = m_align and m_align.group(1).lower() in ('center', 'right')
+            # `align="left"` es la izquierda que eligió el usuario en el
+            # editor (`proyecto_view._html_del_editor`): se respeta. El
+            # `text-align:left` de estilo (títulos de `a_html`) se justifica
+            # como siempre.
+            ya_alineado = m_align and m_align.group(1).lower() in ('center', 'right', 'left')
             if 'style="' in attrs.lower():
                 def _fix_style(sm):
                     s = _strip_text_align(sm.group(1))
@@ -2190,6 +2225,45 @@ def _cargar_cronograma_data(pid: int) -> tuple[dict, dict, dict]:
     return {r['partida_id']: dict(r) for r in rows}
 
 
+def _cpm_reporte(pid: int, proy: dict, cron: dict, plazo: int) -> dict:
+    """El CPM de la pantalla para los reportes: `{partida_id: {ES, EF…}}`.
+
+    Corre sobre TODAS las partidas del proyecto en el orden del Gantt
+    (`partidas_ops.partidas_en_orden`), no sobre los `items` del reporte: las
+    predecesoras se escriben con el «#» de fila, que solo existe en esa
+    numeración (agrupada por sub-presupuesto). Con otra lista —la de
+    `calcular_totales`, o un extracto— cada «#» apuntaba a otra partida.
+    `{}` si algo falla: el reporte cae al `inicio_dia` guardado."""
+    from core.cronograma import cpm
+    from core.partidas_ops import COLUMNAS_CPM, partidas_en_orden
+    try:
+        conn = get_db()
+        try:
+            partidas = partidas_en_orden(conn, pid, COLUMNAS_CPM)
+        finally:
+            conn.close()
+        nw = _non_working_set_for(proy, plazo + 365)
+        # Gantt, valorizado, adquisiciones y Curva S (y su vista previa)
+        # piden el mismo CPM: la clave lleva TODO lo que entra al cálculo,
+        # así que cualquier cambio lo recalcula.
+        clave = (pid, plazo, frozenset(nw),
+                 tuple(tuple(p[c] for c in COLUMNAS_CPM) for p in partidas),
+                 tuple(sorted((k, tuple(sorted(v.items())))
+                              for k, v in cron.items())))
+        res = _CPM_CACHE.get(clave)
+        if res is None:
+            res = cpm(cron, partidas, plazo, nw)
+            if len(_CPM_CACHE) >= 8:
+                _CPM_CACHE.pop(next(iter(_CPM_CACHE)))
+            _CPM_CACHE[clave] = res
+        return {k: dict(v) for k, v in res.items()}
+    except Exception:                                   # noqa: BLE001
+        return {}
+
+
+_CPM_CACHE: dict = {}
+
+
 #: Hueco ante cada monto de los cronogramas por período (issue #49).
 #: QTextDocument solo aplica el `padding` de celda escrito en px: el
 #: «padding:5pt 6pt» de esas tablas no hace nada, y con montos grandes cada
@@ -2299,12 +2373,7 @@ def _html_cronograma_valorizado(pid: int, proy: dict, items: list, *,
 
     # Correr CPM como en la UI — usa las predecesoras + saltos por feriados
     # para calcular la fecha real de cada partida (no la "inicio_dia" cruda).
-    partidas_list = [entry['partida'] for entry in items]
-    non_working = _non_working_set_for(proy, plazo + 365)
-    try:
-        tasks_cpm = cpm(cron, partidas_list, plazo, non_working)
-    except Exception:
-        tasks_cpm = {}
+    tasks_cpm = _cpm_reporte(pid, proy, cron, plazo)
     max_ef = max((t['EF'] for t in tasks_cpm.values() if t.get('EF', 0) > 0),
                   default=plazo)
     ventanas = ventanas_periodos(proy, max(max_ef, plazo), period_days)
@@ -2770,7 +2839,13 @@ def _html_cronograma_curva_s(pid: int, proy: dict, items: list, *,
 
     period_days = 7 if escala == 'semana' else 30
     label = 'Semana' if escala == 'semana' else 'Mes'
-    ventanas = ventanas_periodos(proy, plazo, period_days)
+    # Fechas del CPM, como la pantalla: con el `inicio_dia` guardado se
+    # ignoraban las predecesoras, y con ventanas hasta el plazo lo programado
+    # después se perdía (la curva no llegaba al 100 %).
+    tasks_cpm = _cpm_reporte(pid, proy, cron, plazo)
+    max_ef = max((t['EF'] for t in tasks_cpm.values() if t.get('EF', 0) > 0),
+                 default=plazo)
+    ventanas = ventanas_periodos(proy, max(max_ef, plazo), period_days)
     n_periods = len(ventanas)
 
     totales_periodo = [0.0] * n_periods
@@ -2783,7 +2858,7 @@ def _html_cronograma_curva_s(pid: int, proy: dict, items: list, *,
         cd_total += parcial
         c = cron.get(p['id'], {})
         dur = c.get('duracion') or 0
-        ini = c.get('inicio_dia') or 1
+        ini = tasks_cpm.get(p['id'], {}).get('ES') or c.get('inicio_dia') or 1
         segs = c.get('segmentos') or ''
         if dur > 0 and parcial > 0:
             distrib = distribuir_ventanas(segs, ini, dur, parcial, ventanas)
@@ -2876,12 +2951,7 @@ def _html_cronograma_adquisiciones_v2(pid: int, proy: dict, items: list, *,
     label_plural = 'semanas' if escala == 'semana' else 'meses'
 
     # CPM (mismo cálculo que la UI)
-    partidas_list = [entry['partida'] for entry in items]
-    non_working = _non_working_set_for(proy, plazo + 365)
-    try:
-        tasks_cpm = cpm(cron, partidas_list, plazo, non_working)
-    except Exception:
-        tasks_cpm = {}
+    tasks_cpm = _cpm_reporte(pid, proy, cron, plazo)
     max_ef = max((t['EF'] for t in tasks_cpm.values() if t.get('EF', 0) > 0),
                   default=plazo)
     ventanas = ventanas_periodos(proy, max(max_ef, plazo), period_days)
@@ -3441,6 +3511,17 @@ def _html_cronograma(pid: int, proy: dict, items: list) -> str:
     ).fetchall()
     conn.close()
     cron = {r['partida_id']: dict(r) for r in rows_cron}
+    # Inicio y fin del CPM (predecesoras, domingos y feriados), los mismos de
+    # la pantalla; el `inicio_dia` guardado es solo la restricción «no antes».
+    tasks_cpm = _cpm_reporte(pid, proy, cron, plazo)
+
+    def _ini_fin(pid_p, c):
+        t = tasks_cpm.get(pid_p) or {}
+        if (t.get('EF') or 0) > 0:
+            return t['ES'], t['EF']
+        ini = c.get('inicio_dia') or 1
+        dur = c.get('duracion') or 0
+        return ini, (ini + dur - 1 if dur else ini)
 
     parts = ['<h2>Cronograma de Obra</h2>']
 
@@ -3477,8 +3558,8 @@ def _html_cronograma(pid: int, proy: dict, items: list) -> str:
     for entry in items:
         p = entry['partida']
         c = cron.get(p['id'])
-        if c:
-            fin = (c.get('inicio_dia') or 1) + (c.get('duracion') or 0) - 1
+        if c and not p.get('es_titulo'):
+            fin = _ini_fin(p['id'], c)[1]
             if fin > max_dia:
                 max_dia = fin
     max_dia = max(max_dia, 1)
@@ -3489,8 +3570,7 @@ def _html_cronograma(pid: int, proy: dict, items: list) -> str:
         p = entry['partida']
         c = cron.get(p['id'], {})
         dur = c.get('duracion') or 0
-        ini = c.get('inicio_dia') or 1
-        fin = ini + dur - 1 if dur else ini
+        ini, fin = _ini_fin(p['id'], c)
         pred = c.get('predecesoras') or ''
         es_hito = c.get('es_hito') or 0
         es_titulo = bool(p.get('es_titulo'))
@@ -3511,7 +3591,7 @@ def _html_cronograma(pid: int, proy: dict, items: list) -> str:
                 width_pct = max(0.8, 100 / max_dia)   # ~1 día visual
             else:
                 offset_pct = max(0, (ini - 1) / max_dia * 100)
-                width_pct  = max(1, dur / max_dia * 100)
+                width_pct  = max(1, (fin - ini + 1) / max_dia * 100)
             # Truncar para que no exceda
             if offset_pct + width_pct > 100:
                 width_pct = 100 - offset_pct
@@ -3865,9 +3945,15 @@ def _html_insumos_por_proveedor(insumos: list, sym: str, dec: int, bg_cab: str,
         lst = grupos[k]
         sub = sum((x.get('parcial_total') or 0) for x in lst)
         pct = (sub / total_general * 100) if total_general else 0
+        # Marcada como fila de título (`_evitar_cortes`): va con su primer
+        # insumo. Sin la marca quedaba sola al pie de la hoja y su % pasaba a
+        # la siguiente, debajo de la cabecera repetida. La marca va DESPUÉS
+        # del nombre: el texto que sigue a un ancla sale partido al extraerlo
+        # del PDF («P» / «roveedor»), y así el nombre se busca entero.
         filas.append(
             f'<tr><td colspan="4" style="background:{bg_cab};font-weight:700;'
-            f'padding:5pt 8pt">{escape(k or "Sin proveedor")}</td>'
+            f'padding:5pt 8pt">{escape(k or "Sin proveedor")}'
+            f'<a name="{_MARCA_TITULO}"></a></td>'
             f'<td class="r" style="background:{bg_cab};font-weight:700">'
             f'{sym} {_fmt(sub, dec)}<br/>'
             f'<span style="font-weight:400;font-size:8pt">{fmt_pct(pct)}</span></td></tr>')
@@ -4555,9 +4641,10 @@ class reporte_compuesto:
         self._previo = _COMPUESTO
         # Los cuerpos maquetados duran la sesión (core/cache_reportes): la
         # clave es el HTML mismo, así que el Completo siguiente reutiliza los
-        # de las secciones que no cambiaron.
-        from core.cache_reportes import maquetas
-        _COMPUESTO = {'docs': maquetas(), 'contar': False}
+        # de las secciones que no cambiaron. Y los de ESTA generación se
+        # quedan hasta que termine aunque la sesión los suelte por tope.
+        from core.cache_reportes import maquetas_de_una_generacion
+        _COMPUESTO = {'docs': maquetas_de_una_generacion(), 'contar': False}
         return _COMPUESTO
 
     def __exit__(self, *_exc):
@@ -5472,7 +5559,7 @@ def _decidir_cortes(doc, reglas, lh, med, sin_cabeceras, caben,
 # de siempre (`_evitar_cortes`).
 
 #: Reportes que se paginan por bloques (ver `_PdfRenderer.por_bloques`).
-_TIPOS_POR_BLOQUES = frozenset({'acus', 'metrados'})
+_TIPOS_POR_BLOQUES = frozenset({'acus', 'metrados', 'metrados_acero'})
 
 #: En False, siempre el camino de siempre (para comparar en los tests).
 _POR_BLOQUES = True
@@ -7318,6 +7405,10 @@ def _build_html_de_fabrica(tipo: str, pid: int, solo_pids=None, sub=None) -> tup
         return ('Hoja de Metrados',
                 _html_metrados(pid, proy, items),
                 proy)
+    if tipo == 'metrados_acero':
+        return ('Planilla de Acero',
+                _html_metrados(pid, proy, items, solo_acero=True),
+                proy)
     if tipo == 'insumos':
         return ('Relación de Insumos',
                 _html_insumos(pid, proy),
@@ -7507,17 +7598,39 @@ def generar_pdf(tipo: str, pid: int, *, with_cover: bool = True,
 
 
 @con_moneda_del_proyecto
-def generar_pdf_archivo(tipo: str, pid: int, out_path: str, *,
-                          with_cover: bool = True,
-                          paper: str = 'A4', orient: str = 'portrait',
-                          pie_offset: int = 0, pie_total: int | None = None,
-                          solo_pids=None, sub=None):
+def generar_pdf_archivo(tipo: str, pid: int, out_path: str, **kw):
     """Genera un PDF y lo guarda en disco.
 
     `pie_offset` / `pie_total` permiten numeración continua cuando este PDF
     forma parte de un compuesto (Reporte Completo merged): el footer mostrará
     `Página {index+offset+1} de {pie_total}`.
+
+    Qt no avisa si no pudo escribir (disco lleno, cuota): el PDF quedaba
+    cortado y se daba por bueno. Se comprueba que termine en %%EOF.
     """
+    _generar_pdf_archivo(tipo, pid, out_path, **kw)
+    comprobar_pdf_completo(out_path)
+
+
+def comprobar_pdf_completo(ruta: str) -> None:
+    from utils.i18n import tr
+    try:
+        with open(ruta, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 1024))
+            completo = b'%%EOF' in f.read()
+    except OSError:
+        completo = False
+    if not completo:
+        raise OSError(tr("El PDF quedó incompleto: no se pudo escribir entero "
+                         "(¿disco lleno?)."))
+
+
+def _generar_pdf_archivo(tipo: str, pid: int, out_path: str, *,
+                         with_cover: bool = True,
+                         paper: str = 'A4', orient: str = 'portrait',
+                         pie_offset: int = 0, pie_total: int | None = None,
+                         solo_pids=None, sub=None):
     _BUILD_HTML_PAPER['paper'] = paper
     _BUILD_HTML_PAPER['orient'] = orient
     _pids_fichas = solo_pids        # fichas adjuntas: solo las del sub (#77)
@@ -7770,16 +7883,15 @@ def _html_valorizacion(val: dict, proy: dict, filas: list, resumen: dict) -> str
              f'<td style="{ds_css}">{cel_desc}</td>',
              f'<td style="{it_css}text-align:center">'
              f'{"" if es_tit else escape(f.get("unidad") or "")}</td>']
-        # El hueco donde la celda de la izquierda es texto o cifra (Und, otra
-        # columna de valor); tras una divisoria de grupo la barra ya separa.
-        previa = None
+        # El hueco en TODAS las celdas de valor: también tras una divisoria
+        # de grupo, donde la barra (2 px) no separa nada y el metrado más
+        # ancho de la columna quedaba a 1,9 pt de ella («|216.00»).
         for col in layout:
             if col is SEP:
-                r.append(SEP_TD); previa = SEP; continue
+                r.append(SEP_TD); continue
             grp, fld = col
-            r.append(f'<td width="{_W[fld]}" style="{cell_css(grp, previa is not SEP)}">'
+            r.append(f'<td width="{_W[fld]}" style="{cell_css(grp, True)}">'
                      f'{_valor(f, grp, fld, es_tit)}</td>')
-            previa = col
         return '<tr>' + ''.join(r) + '</tr>'
 
     for f in filas:

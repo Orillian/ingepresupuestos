@@ -7,6 +7,7 @@ from openpyxl.styles import Font, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import WorksheetProperties, PageSetupProperties
 from openpyxl.worksheet.page import PageMargins
+from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 import os
 import re
 import io
@@ -27,6 +28,61 @@ _FONT_R  = os.path.abspath(os.path.join(_FONTS_DIR, 'Inter.ttf'))
 _FONT_B  = _FONT_R          # variable: el mismo file maneja Bold
 _FONT_RI = os.path.abspath(os.path.join(_FONTS_DIR, 'Inter-Italic.ttf'))
 _FONT_BI = _FONT_RI         # variable: el mismo file maneja Bold Italic
+
+
+# ─── Libro con fusiones rápidas ──────────────────────────────────────────────
+
+class _RangosFusionados(MultiCellRange):
+    """Las celdas combinadas de una hoja, con la misma regla que openpyxl pero
+    sin su costo cuadrático.
+
+    `ws.merge_cells` pregunta «¿este rango ya cabe en uno combinado?»
+    recorriendo TODOS los rangos de la hoja: con las ~10 000 combinaciones del
+    Excel de ACU de un presupuesto de 900 partidas eran 55 millones de
+    comparaciones (19 s). Un rango solo cabe en otro que pase por su primera
+    fila, así que basta mirar los de esa fila: mismo resultado, mismo orden."""
+
+    def __init__(self):
+        super().__init__()
+        self._por_fila = {}
+
+    def __contains__(self, coord):
+        if isinstance(coord, str):
+            coord = CellRange(coord)
+        return any(coord <= r for r in self._por_fila.get(coord.min_row, ()))
+
+    def add(self, coord):
+        cr = coord
+        if isinstance(coord, str):
+            cr = CellRange(coord)
+        elif not isinstance(coord, CellRange):
+            raise ValueError("You can only add CellRanges")
+        if cr not in self:
+            self.ranges.add(cr)
+            for fila in range(cr.min_row, cr.max_row + 1):
+                self._por_fila.setdefault(fila, []).append(cr)
+
+    def remove(self, coord):
+        if not isinstance(coord, CellRange):
+            coord = CellRange(coord)
+        self.ranges.remove(coord)
+        for fila in range(coord.min_row, coord.max_row + 1):
+            self._por_fila[fila] = [r for r in self._por_fila.get(fila, ())
+                                    if r != coord]
+
+
+class _Libro(openpyxl.Workbook):
+    """`openpyxl.Workbook` cuyas hojas combinan celdas con `_RangosFusionados`."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        for ws in self._sheets:
+            ws.merged_cells = _RangosFusionados()
+
+    def create_sheet(self, title=None, index=None):
+        ws = super().create_sheet(title, index)
+        ws.merged_cells = _RangosFusionados()
+        return ws
 
 
 # ─── Paleta del sistema de diseño (espejo del PDF) ───────────────────────────
@@ -195,12 +251,17 @@ def _herramientas_solo_monto() -> bool:
     return herramientas_solo_monto()
 
 
-def _montos_herramientas(conn, partida_id) -> dict:
+def _montos_herramientas(conn, partida_id, solo_monto=None) -> dict:
     """{id de la línea: monto real} de las herramientas en %MO de una partida,
     o {} si la casilla está apagada. Los reportes completos calculan el
     parcial como cantidad × precio, que para un % no es su monto: si es lo
-    único que se imprime, tiene que ser el de verdad."""
-    if not _herramientas_solo_monto():
+    único que se imprime, tiene que ser el de verdad.
+
+    `solo_monto` es la casilla ya leída: leerla arma el formato con su tema
+    (unos ms) y en un bucle de 900 partidas pesaba un segundo."""
+    if solo_monto is None:
+        solo_monto = _herramientas_solo_monto()
+    if not solo_monto:
         return {}
     return {it['id']: it['parcial'] for it in get_acu_items(conn, partida_id)[0]
             if es_herramienta_pct(it['tipo'], it['unidad'])}
@@ -221,6 +282,16 @@ def _calcular_rubros_pie(conn, proyecto_id, cd):
 
 # ─── EXCEL: Fórmula Polinómica ────────────────────────────────────────────────
 
+# Orden de las partidas: por sub-presupuesto (el Principal primero, luego en el
+# orden de sus pestañas) y dentro de cada uno por ítem, como el PDF
+# (`calcular_totales`). Cada sub numera desde «01»: `ORDER BY item` a secas
+# intercalaba los ACU y metrados de todos los subs.
+_ORDEN_SUB = (
+    "(p.sub_presupuesto_id IS NOT NULL), "
+    "(SELECT s.orden FROM sub_presupuestos s WHERE s.id = p.sub_presupuesto_id), "
+    "p.sub_presupuesto_id, p.item")
+
+
 @con_moneda_del_proyecto
 def exportar_formula_polinomica(proyecto_id, formula_id=None):
     """Excel de UNA fórmula (la primera si no se dice cuál). Antes leía los
@@ -239,7 +310,7 @@ def exportar_formula_polinomica(proyecto_id, formula_id=None):
     ).fetchall()
     conn.close()
 
-    wb = openpyxl.Workbook()
+    wb = _Libro()
     ws = wb.active
     ws.title = "Fórmula Polinómica"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -815,7 +886,7 @@ def exportar_presupuesto(proyecto_id, sub=None):
     SPACER_H = {1: 7, 2: 6, 3: 5, 4: 4, 5: 4}
 
     # ── Workbook setup ──────────────────────────────────────────────────────
-    wb = openpyxl.Workbook()
+    wb = _Libro()
     ws = wb.active
     ws.title = "Presupuesto"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -1203,7 +1274,8 @@ def exportar_acus(proyecto_id, sub=None):
     conn     = get_db()
     proyecto = conn.execute("SELECT * FROM proyectos WHERE id=?", (proyecto_id,)).fetchone()
     partidas = conn.execute(
-        "SELECT * FROM partidas_ppto WHERE proyecto_id=? AND es_titulo=0 ORDER BY item",
+        "SELECT * FROM partidas_ppto p WHERE proyecto_id=? AND es_titulo=0 ORDER BY "
+        + _ORDEN_SUB,
         (proyecto_id,)
     ).fetchall()
     if sub is not None:             # un solo sub-presupuesto (#77)
@@ -1224,7 +1296,7 @@ def exportar_acus(proyecto_id, sub=None):
     side_slate_300 = Side(style='thin', color=C_SLATE_300)
 
     # ── Workbook setup ──────────────────────────────────────────────────────
-    wb = openpyxl.Workbook()
+    wb = _Libro()
     ws = wb.active
     ws.title = "ACUs"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -1590,7 +1662,7 @@ def exportar_insumos(proyecto_id, por_sub: bool = False, sub=None):
     finally:
         _conn3.close()
 
-    wb = openpyxl.Workbook()
+    wb = _Libro()
     for _i_bloque, (_nom_sub, insumos) in enumerate(_bloques):
         ws = wb.active if _i_bloque == 0 else wb.create_sheet()
         # Excel: máx 31 caracteres y sin []:*?/\\ en el nombre de hoja.
@@ -1849,7 +1921,8 @@ def _hoja_metrados(wb, proyecto_id, sub=None):
     conn     = get_db()
     proyecto = conn.execute("SELECT * FROM proyectos WHERE id=?", (proyecto_id,)).fetchone()
     todas    = conn.execute(
-        "SELECT * FROM partidas_ppto WHERE proyecto_id=? ORDER BY item", (proyecto_id,)
+        "SELECT * FROM partidas_ppto p WHERE proyecto_id=? ORDER BY " + _ORDEN_SUB,
+        (proyecto_id,)
     ).fetchall()
     if sub is not None:             # un solo sub-presupuesto (#77)
         from core import reporte_sub as _RS
@@ -2099,7 +2172,8 @@ def _hoja_acero_metrados(wb, proyecto_id, sub=None):
     conn     = get_db()
     proyecto = conn.execute("SELECT * FROM proyectos WHERE id=?", (proyecto_id,)).fetchone()
     todas    = conn.execute(
-        "SELECT * FROM partidas_ppto WHERE proyecto_id=? ORDER BY item", (proyecto_id,)
+        "SELECT * FROM partidas_ppto p WHERE proyecto_id=? ORDER BY " + _ORDEN_SUB,
+        (proyecto_id,)
     ).fetchall()
     if sub is not None:             # un solo sub-presupuesto (#77)
         from core import reporte_sub as _RS
@@ -2121,20 +2195,23 @@ def _hoja_acero_metrados(wb, proyecto_id, sub=None):
     ws.print_options.gridLines = False
     ws.print_options.gridLinesSet = True
 
-    N = 7  # Descripción · Ø · Veces · N° elem. · Longitud · kg/m · Parcial
+    # N° estr. (n_estructuras) faltaba y el parcial no cuadraba con las
+    # columnas (caza de bugs 3.2.8); va tras el Ø, como en la planilla.
+    N = 8  # Descripción · Ø · N° estr. · Veces · N° elem. · Longitud · kg/m · Parcial
     ws.column_dimensions['A'].width = 28  # Descripción
     ws.column_dimensions['B'].width = 8   # Ø
-    ws.column_dimensions['C'].width = 9   # Veces
-    ws.column_dimensions['D'].width = 9   # N° elem.
-    ws.column_dimensions['E'].width = 11  # Longitud
-    ws.column_dimensions['F'].width = 10  # kg/m
-    ws.column_dimensions['G'].width = 13  # Parcial
+    ws.column_dimensions['C'].width = 9   # N° estr.
+    ws.column_dimensions['D'].width = 9   # Veces
+    ws.column_dimensions['E'].width = 9   # N° elem.
+    ws.column_dimensions['F'].width = 11  # Longitud
+    ws.column_dimensions['G'].width = 10  # kg/m
+    ws.column_dimensions['H'].width = 13  # Parcial
 
     # ── Encabezado 3 zonas + nombre proyecto en row 2 centro ────────────────
-    # cols_partition=(1, 5) → Left=A (28) · Center=B-E (37) · Right=F-G (23).
+    # cols_partition=(1, 6) → Left=A (28) · Center=B-F (46) · Right=G-H (23).
     # Col A "Descripción" ya es ancha (28) → suficiente para "ingePresupuestos".
     r = _xlsx_header_pdf_style(ws, proyecto, 'Hoja de Metrados de Acero', N,
-                                  cols_partition=(1, 5))
+                                  cols_partition=(1, 6))
 
     # ── Título h2 ───────────────────────────────────────────────────────────
     from utils.theme import accent_reportes
@@ -2184,6 +2261,7 @@ def _hoja_acero_metrados(wb, proyecto_id, sub=None):
 
         # ── Cabecera de columnas (border-bottom slate-300 thin) ─────────────
         hdrs = [('Descripción', 'left'), ('Ø', 'center'),
+                ('N° estr.', 'right'),
                 ('Veces', 'right'), ('N° elem.', 'right'),
                 ('Longitud', 'right'), ('kg/m', 'right'),
                 ('Parcial', 'right')]
@@ -2205,8 +2283,9 @@ def _hoja_acero_metrados(wb, proyecto_id, sub=None):
                                        wrap_text=True)
             c_dia = ws.cell(r, 2, det.get('diametro') or ''); c_dia.font = num_font
             c_dia.alignment = Alignment(horizontal='center', vertical='top')
-            # Veces (n_veces), N° elem. (n_elementos)
-            for col, key in [(3, 'n_veces'), (4, 'n_elementos')]:
+            # N° estr. (n_estructuras), Veces (n_veces), N° elem. (n_elementos):
+            # vacío solo sin dato, como en la planilla.
+            for col, key in [(3, 'n_estructuras'), (4, 'n_veces'), (5, 'n_elementos')]:
                 v = det.get(key)
                 if v is not None:
                     cn = ws.cell(r, col, v); cn.font = num_font
@@ -2214,17 +2293,17 @@ def _hoja_acero_metrados(wb, proyecto_id, sub=None):
                     cn.alignment = Alignment(horizontal='right', vertical='top')
             # Longitud
             if det.get('longitud') is not None:
-                cn = ws.cell(r, 5, det['longitud']); cn.font = num_font
+                cn = ws.cell(r, 6, det['longitud']); cn.font = num_font
                 cn.number_format = fmt_4
                 cn.alignment = Alignment(horizontal='right', vertical='top')
             # kg/m
             if det.get('kg_ml'):
-                cn = ws.cell(r, 6, det['kg_ml']); cn.font = num_font
+                cn = ws.cell(r, 7, det['kg_ml']); cn.font = num_font
                 cn.number_format = fmt_4
                 cn.alignment = Alignment(horizontal='right', vertical='top')
             # Parcial
             parcial = det.get('parcial') or 0
-            c_p = ws.cell(r, 7, parcial); c_p.font = num_font
+            c_p = ws.cell(r, 8, parcial); c_p.font = num_font
             c_p.number_format = fmt_4
             c_p.alignment = Alignment(horizontal='right', vertical='top')
             ws.row_dimensions[r].height = max(16, _alto_fila(
@@ -2232,11 +2311,11 @@ def _hoja_acero_metrados(wb, proyecto_id, sub=None):
             r += 1
 
         # ── Total kg — bold slate-900, SIN bordes ───────────────────────────
-        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=6)
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=7)
         c_tl = ws.cell(r, 1, 'Total acero (kg)')
         c_tl.font = Font(name='Inter', bold=True, size=11, color='1F2A38')
         c_tl.alignment = Alignment(horizontal='right', vertical='center')
-        c_tv = ws.cell(r, 7, detalles_tot)
+        c_tv = ws.cell(r, 8, detalles_tot)
         c_tv.font = Font(name='Inter', bold=True, size=11, color='1F2A38')
         c_tv.number_format = fmt_4
         c_tv.alignment = Alignment(horizontal='right', vertical='center')
@@ -2258,9 +2337,9 @@ def _hoja_especificaciones(wb, proyecto_id):
     conn     = get_db()
     proyecto = conn.execute("SELECT * FROM proyectos WHERE id=?", (proyecto_id,)).fetchone()
     partidas = conn.execute(
-        """SELECT * FROM partidas_ppto WHERE proyecto_id=? AND es_titulo=0
+        """SELECT * FROM partidas_ppto p WHERE proyecto_id=? AND es_titulo=0
            AND especificaciones IS NOT NULL AND especificaciones != ''
-           ORDER BY item""", (proyecto_id,)
+           ORDER BY """ + _ORDEN_SUB, (proyecto_id,)
     ).fetchall()
     conn.close()
 
@@ -2493,7 +2572,7 @@ def exportar_valorizacion(val_id):
         return round(v, dp) if v is not None else None
 
     from openpyxl.styles import Border, Side
-    wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Valorización"
+    wb = _Libro(); ws = wb.active; ws.title = "Valorización"
     ws.sheet_view.showGridLines = False
     ws.print_options.gridLines = False; ws.print_options.gridLinesSet = True
     ws.page_setup.orientation = 'landscape'
@@ -2638,11 +2717,17 @@ def exportar_valorizacion(val_id):
 
 
 @con_moneda_del_proyecto
-def exportar_metrados(proyecto_id, sub=None):
-    wb = openpyxl.Workbook()
+def exportar_metrados(proyecto_id, sub=None, solo_acero=False):
+    """Hoja de Metrados (+ hoja Acero si hay datos). `solo_acero`: solo la
+    hoja Acero, lo que exporta la pestaña Acero; sin datos → ValueError."""
+    wb = _Libro()
     wb.remove(wb.active)
-    _hoja_metrados(wb, proyecto_id, sub=sub)
+    if not solo_acero:
+        _hoja_metrados(wb, proyecto_id, sub=sub)
     _hoja_acero_metrados(wb, proyecto_id, sub=sub)  # solo si hay datos de acero
+    if not wb.worksheets:
+        from utils.i18n import tr
+        raise ValueError(tr("El proyecto no tiene planillas de acero."))
     buf = io.BytesIO()
     _guardar_libro(wb, buf)
     buf.seek(0)
@@ -2651,7 +2736,7 @@ def exportar_metrados(proyecto_id, sub=None):
 
 @con_moneda_del_proyecto
 def exportar_gastos_generales(proyecto_id):
-    wb = openpyxl.Workbook()
+    wb = _Libro()
     wb.remove(wb.active)
     _hoja_gastos_generales(wb, proyecto_id)
     buf = io.BytesIO()
@@ -2671,7 +2756,7 @@ def exportar_reporte_completo(proyecto_id):
     rubros_pie, total_final = _calcular_rubros_pie(conn, proyecto_id, totales['cd'])
     conn.close()
 
-    wb = openpyxl.Workbook()
+    wb = _Libro()
     wb.remove(wb.active)
 
     # ── 1. Presupuesto ────────────────────────────────────────────────────────
@@ -2759,11 +2844,13 @@ def exportar_reporte_completo(proyecto_id):
     ra = _xlsx_encabezado(ws_a, proyecto, 'ANÁLISIS DE COSTOS UNITARIOS', Na)
 
     partidas_hoja = conn.execute(
-        "SELECT * FROM partidas_ppto WHERE proyecto_id=? AND es_titulo=0 ORDER BY item",
+        "SELECT * FROM partidas_ppto p WHERE proyecto_id=? AND es_titulo=0 ORDER BY "
+        + _ORDEN_SUB,
         (proyecto_id,)
     ).fetchall()
 
     from core.subpartidas import usadas_en
+    solo_monto_h = _herramientas_solo_monto()
     for partida in [*partidas_hoja,
                     *usadas_en(conn, [p['id'] for p in partidas_hoja])]:
         items_acu = conn.execute(
@@ -2779,7 +2866,7 @@ def exportar_reporte_completo(proyecto_id):
         if not items_acu:
             continue
 
-        montos_h = _montos_herramientas(conn, partida['id'])
+        montos_h = _montos_herramientas(conn, partida['id'], solo_monto_h)
         ws_a.cell(ra, 1, f"Partida   {partida['item']}").font = Font(name='Inter', bold=True, size=11)
         ws_a.merge_cells(start_row=ra, start_column=2, end_row=ra, end_column=7)
         ws_a.cell(ra, 2, partida['descripcion']).font = Font(name='Inter', bold=True, size=11)
@@ -3218,13 +3305,15 @@ def exportar_pdf(proyecto_id):
     story.append(Spacer(1, 0.2*cm))
 
     partidas_hoja = conn.execute(
-        "SELECT * FROM partidas_ppto WHERE proyecto_id=? AND es_titulo=0 ORDER BY item",
+        "SELECT * FROM partidas_ppto p WHERE proyecto_id=? AND es_titulo=0 ORDER BY "
+        + _ORDEN_SUB,
         (proyecto_id,)
     ).fetchall()
 
     col_acu = [2.0*cm, 6.5*cm, 1.0*cm, 1.8*cm, 1.8*cm, 2.0*cm, 2.9*cm]
 
     from core.subpartidas import usadas_en
+    solo_monto_h = _herramientas_solo_monto()
     for partida in [*partidas_hoja,
                     *usadas_en(conn, [p['id'] for p in partidas_hoja])]:
         items_acu = conn.execute(
@@ -3240,7 +3329,7 @@ def exportar_pdf(proyecto_id):
         if not items_acu:
             continue
 
-        montos_h = _montos_herramientas(conn, partida['id'])
+        montos_h = _montos_herramientas(conn, partida['id'], solo_monto_h)
         acu_data = []
         from utils.formatting import texto_rendimiento
         _rt = texto_rendimiento(partida['rendimiento'], partida['unidad'],
@@ -3428,7 +3517,8 @@ def exportar_pdf(proyecto_id):
     story.append(Spacer(1, 0.2*cm))
 
     all_partidas = conn.execute(
-        "SELECT * FROM partidas_ppto WHERE proyecto_id=? ORDER BY item", (proyecto_id,)
+        "SELECT * FROM partidas_ppto p WHERE proyecto_id=? ORDER BY " + _ORDEN_SUB,
+        (proyecto_id,)
     ).fetchall()
 
     col_met_det = [7.0*cm, 1.5*cm, 1.5*cm, 1.8*cm, 1.8*cm, 1.8*cm, 2.6*cm]
@@ -3642,9 +3732,9 @@ def exportar_pdf(proyecto_id):
     # 6. ESPECIFICACIONES TÉCNICAS (si existen)
     # ══════════════════════════════════════════════════════════════════════════
     partidas_spec = conn.execute(
-        """SELECT * FROM partidas_ppto WHERE proyecto_id=? AND es_titulo=0
+        """SELECT * FROM partidas_ppto p WHERE proyecto_id=? AND es_titulo=0
            AND especificaciones IS NOT NULL AND especificaciones != ''
-           ORDER BY item""", (proyecto_id,)
+           ORDER BY """ + _ORDEN_SUB, (proyecto_id,)
     ).fetchall()
 
     def _es_enc_spec(texto):

@@ -131,6 +131,7 @@ def test_formulario_de_nuevo_proyecto_sin_ubigeo_fuera_del_peru():
     _borrar_pais()
     v = NuevoProyectoView(Usuario(id=1, nombre="t", rol="admin"))
     _VIVAS.append(v)
+    v.inp_ubic.textEdited.emit('l')                     # se arma con la 1.ª tecla
     assert v.inp_ubic.completer() is not None          # Perú: UBIGEO
     paises.aplicar_pais('CO')
     try:
@@ -148,6 +149,10 @@ def test_ubigeo_pone_primero_lo_que_empieza_por_lo_escrito():
     _borrar_pais()
     v = NuevoProyectoView(Usuario(id=1, nombre="t", rol="admin"))
     _VIVAS.append(v)
+    # El autocompletado se arma con la primera tecla (perezoso, 3.2.10).
+    assert v.inp_ubic.completer() is None
+    v.inp_ubic.textEdited.emit('b')
+    assert v.inp_ubic.completer() is not None
     proxy = v._ubigeo_proxy
     proxy.set_query('bog')
     primeros = [proxy.data(proxy.index(i, 0)) for i in range(min(3, proxy.rowCount()))]
@@ -178,6 +183,68 @@ def test_proyecto_nuevo_en_colombia_lleva_iva_19():
         conn.close()
         assert p['moneda'] == 'Pesos Colombianos', dict(p)
         assert p['igv_pct'] == 19.0, dict(p)
+    finally:
+        _borrar_pais()
+
+
+def test_proyecto_nuevo_en_colombia_nace_con_su_pie_aiu():
+    """El total de un proyecto nuevo no cambia al abrir la pestaña «Pie»:
+    el pie del país (en Colombia AIU, IVA solo sobre la utilidad) se siembra
+    al crearlo. Antes, hasta abrirla, el total salía del pie simple
+    (GG 10 % + utilidad 5 % + IVA sobre el subtotal)."""
+    from views.nuevo_proyecto_view import NuevoProyectoView
+    from models.usuario import Usuario
+    _borrar_pais()
+    paises.aplicar_pais('CO')
+    try:
+        v = NuevoProyectoView(Usuario(id=None, nombre="t", rol="admin"))
+        _VIVAS.append(v)
+        creados = []
+        v.proyecto_creado.connect(creados.append)
+        v.inp_nombre.setText("Prueba AIU")
+        v._crear()
+        assert creados, v.lbl_error.text()
+        pid = creados[0]
+        conn = d.get_db()
+        try:
+            codigos = [r[0] for r in conn.execute(
+                "SELECT codigo FROM pie_rubros WHERE proyecto_id=? AND activo=1"
+                " ORDER BY orden", (pid,))]
+            part = conn.execute(
+                "INSERT INTO partidas (proyecto_id, item, descripcion, unidad, metrado,"
+                " precio_unitario, nivel, es_titulo) VALUES (?, '01', 'X', 'm2',"
+                " 1, 1000, 1, 0)", (pid,)).lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+        assert codigos == ['GG', 'IMP', 'UTIL', 'SUB', 'IGV']
+        # 1000 + 20 % + 2 % + 5 % = 1270; IVA 19 % de la utilidad (50) = 9.50
+        assert d.calcular_totales(pid)[1]['total'] == 1279.5
+        assert part
+    finally:
+        _borrar_pais()
+
+
+def test_presupuesto_importado_en_colombia_queda_en_pesos_con_su_pie():
+    """Un presupuesto importado (S10, PowerCost, Delphin…) sin pie propio
+    toma la moneda y el pie del país, como un proyecto nuevo. Antes quedaba
+    en soles con IGV 18 % (los valores por defecto de la tabla)."""
+    from core import importer
+    _borrar_pais()
+    paises.aplicar_pais('CO')
+    try:
+        pid = importer.guardar_importacion(
+            {'nombre': 'Importado'},
+            [{'item': '01', 'descripcion': 'X', 'unidad': 'm2', 'metrado': 1,
+              'precio_unitario': 1000, 'nivel': 1, 'es_titulo': 0}], {}, [], None)
+        conn = d.get_db()
+        try:
+            p = conn.execute("SELECT moneda, igv_pct FROM proyectos WHERE id=?",
+                             (pid,)).fetchone()
+        finally:
+            conn.close()
+        assert (p['moneda'], p['igv_pct']) == ('Pesos Colombianos', 19.0)
+        assert d.calcular_totales(pid)[1]['total'] == 1279.5      # AIU
     finally:
         _borrar_pais()
 

@@ -8,6 +8,7 @@ Equivalente a templates/cronograma.html del Flask, adaptado a PySide6.
 """
 import contextlib
 import json as _json
+import math
 from datetime import datetime, timedelta
 
 from PySide6.QtWidgets import (
@@ -53,6 +54,7 @@ from utils.formatting import fmt, fmt_doc, parse_num, ITEM_TRAMOS_POR_LINEA
 from utils.i18n import N_, tr
 from utils.icons import qss_icon_url
 from utils.theme import nivel_fg as _nivel_fg
+from utils.pantalla import acotar_a_pantalla
 
 
 # ── Paleta consistente con proyecto_view.py ────────────────────────────────
@@ -335,6 +337,24 @@ class CronogramaView(QWidget):
         conn.close()
         self._proy['corte_mes'] = (row['corte_mes'] if row else '') or ''
         return self._proy['corte_mes']
+
+    def reparto_laborable(self) -> bool:
+        """Si el valorizado se reparte por días laborables (leído de la base,
+        como `corte_mes`)."""
+        conn = get_db()
+        row = conn.execute("SELECT reparto_laborable FROM proyectos WHERE id=?",
+                           (self.pid,)).fetchone()
+        conn.close()
+        self._proy['reparto_laborable'] = int((row['reparto_laborable'] if row else 0) or 0)
+        return bool(self._proy['reparto_laborable'])
+
+    def set_reparto_laborable(self, on: bool):
+        conn = get_db()
+        conn.execute("UPDATE proyectos SET reparto_laborable=? WHERE id=?",
+                     (1 if on else 0, self.pid))
+        conn.commit()
+        conn.close()
+        self._proy['reparto_laborable'] = 1 if on else 0
 
     def set_corte_mes(self, corte: str):
         conn = get_db()
@@ -656,7 +676,7 @@ class _DialogExportarGanttPdf(QDialog):
         self.setWindowTitle(tr("Exportar Gantt"))
         self.setMinimumWidth(560)
         self.setMinimumHeight(720)
-        self.resize(580, 740)
+        acotar_a_pantalla(self, 580, 740)
         self.setModal(True)
         # Forzar paleta clara (evita que en temas oscuros se herede el fondo
         # gris/negro del sistema en labels/radios/checks).
@@ -1919,8 +1939,19 @@ class GanttWidget(QWidget):
         self.tbl.setColumnWidth(1, 60)
         self.tbl.setColumnWidth(3, 44)   # Días calendario
         self.tbl.setColumnWidth(4, 44)   # Días laborables
-        self.tbl.setColumnWidth(5, 80)   # Inicio: fecha dd/mm/yyyy
-        self.tbl.setColumnWidth(6, 80)   # Fin:    fecha dd/mm/yyyy
+        # Inicio y Fin: dd/mm/yyyy. La fecha del resumen del proyecto, del
+        # hito y de los títulos va en negrita con la fuente de la app (más
+        # grande que los 11 px de la tabla): con 80 px salía «30/11/20…».
+        # Se mide esa negrita + el padding del QSS (8 px por lado) + el
+        # margen de texto del estilo.
+        _fn = QFont()
+        _fn.setBold(True)
+        _fm = QFontMetricsF(_fn)            # con fracción: así decide Qt si elide
+        _fecha = math.ceil(max(_fm.horizontalAdvance(f"{d}{d}/{d}{d}/{d}{d}{d}{d}")
+                               for d in "0123456789")) + 16 + 2 * (
+            self.tbl.style().pixelMetric(QStyle.PM_FocusFrameHMargin, None, self.tbl) + 1)
+        self.tbl.setColumnWidth(5, max(80, _fecha))   # Inicio
+        self.tbl.setColumnWidth(6, max(80, _fecha))   # Fin
         self.tbl.setColumnWidth(7, 80)
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.verticalHeader().setDefaultSectionSize(self.ROW_H)
@@ -3075,7 +3106,7 @@ class GanttWidget(QWidget):
         dlg = QDialog(self)
         dlg.setWindowTitle(tr("Vista previa — Gantt"))
         dlg.setWindowModality(Qt.ApplicationModal)
-        dlg.resize(1200, 820)
+        acotar_a_pantalla(dlg, 1200, 820)
         vl = QVBoxLayout(dlg)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(0)
@@ -7293,6 +7324,28 @@ class _PeriodosMixin:
         cmb.setCurrentIndex(1)  # espejo de _period_days=30
         cmb.currentIndexChanged.connect(self._on_periodo)
 
+    def _crear_chk_laborables(self):
+        """Casilla «Por días laborables»: opción del PROYECTO
+        (`proyectos.reparto_laborable`), como el corte de mes."""
+        from PySide6.QtWidgets import QCheckBox
+        chk = QCheckBox(tr("Por días laborables"))
+        chk.setToolTip(tr(
+            "Reparte el monto de cada partida entre sus días laborables (sin "
+            "domingos ni feriados), como cuenta la duración el cronograma. "
+            "Apagada, se reparte entre los días calendario de su barra. El "
+            "total no cambia; sí lo que cae en cada período. Vale para todos "
+            "los cronogramas de este presupuesto y sus reportes."))
+        chk.setStyleSheet(
+            f"QCheckBox {{ color:{SLATE_500}; font-size:11px; padding:0 8px; }}")
+        chk.setChecked(self._cv.reparto_laborable())
+        chk.toggled.connect(self._on_reparto_laborable)
+        self._chk_laborables = chk
+        return chk
+
+    def _on_reparto_laborable(self, on: bool):
+        self._cv.set_reparto_laborable(on)
+        self.cargar()
+
     def _on_periodo(self, idx: int):
         self._period_days = 7 if idx == 0 else 30
         if idx > 0:
@@ -7307,6 +7360,12 @@ class _PeriodosMixin:
             self._cmb_per.blockSignals(True)
             self._cmb_per.setCurrentIndex(idx)
             self._cmb_per.blockSignals(False)
+        chk = getattr(self, '_chk_laborables', None)
+        lab = self._cv.reparto_laborable()
+        if chk is not None and chk.isChecked() != lab:
+            chk.blockSignals(True)
+            chk.setChecked(lab)
+            chk.blockSignals(False)
         self._ventanas = ventanas_periodos(self._cv._proy, n_dias, self._period_days)
         return self._ventanas
 
@@ -7389,6 +7448,7 @@ class ValorizadoWidget(_EscGlobalMixin, _PeriodosMixin, QWidget):
             f" border:1px solid {SILVER_300}; border-radius:4px; }}"
         )
         tb_hl.addWidget(cmb)
+        tb_hl.addWidget(self._crear_chk_laborables())
 
         # Toggle: mostrar fechas de inicio/fin de cada período en el header
         from PySide6.QtWidgets import QCheckBox
@@ -8235,7 +8295,7 @@ class ValorizadoWidget(_EscGlobalMixin, _PeriodosMixin, QWidget):
             dlg = QDialog(self)
             dlg.setWindowTitle(tr("Vista previa — Cronograma Valorizado"))
             dlg.setWindowModality(Qt.ApplicationModal)
-            dlg.resize(1100, 800)
+            acotar_a_pantalla(dlg, 1100, 800)
 
             v = QVBoxLayout(dlg)
             v.setContentsMargins(8, 8, 8, 8)
@@ -8450,10 +8510,9 @@ class ValorizadoWidget(_EscGlobalMixin, _PeriodosMixin, QWidget):
         Lee de los QTableWidget en pantalla (poblados por `cargar()`) — eso
         respeta período semanal/mensual y toggle "Mostrar fechas".
         """
-        from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
         from openpyxl.utils import get_column_letter
-        from core.exporter import _xlsx_header_pdf_style
+        from core.exporter import _xlsx_header_pdf_style, _Libro as Workbook
         from utils.theme import accent_reportes
 
         wb = Workbook()
@@ -9026,6 +9085,7 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
             f" border:1px solid {SILVER_300}; border-radius:4px; }}"
         )
         tb_hl.addWidget(cmb)
+        tb_hl.addWidget(self._crear_chk_laborables())
 
         from PySide6.QtWidgets import QCheckBox
         chk_fechas = QCheckBox(tr("Mostrar fechas"))
@@ -9728,7 +9788,7 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
             dlg = QDialog(self)
             dlg.setWindowTitle(tr("Vista previa — Curva S"))
             dlg.setWindowModality(Qt.ApplicationModal)
-            dlg.resize(1100, 800)
+            acotar_a_pantalla(dlg, 1100, 800)
             vv = QVBoxLayout(dlg)
             vv.setContentsMargins(8, 8, 8, 8); vv.setSpacing(6)
             tb = QHBoxLayout()
@@ -10565,10 +10625,9 @@ class CurvaSWidget(_PeriodosMixin, QWidget):
           accent (igual que el PDF), TOTAL con `border-top` 1.5pt slate-700.
         - Zebra sutil `#FBFCFD`; SIN highlight del pico (espejo del PDF).
         """
-        from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
         from openpyxl.utils import get_column_letter
-        from core.exporter import _xlsx_header_pdf_style
+        from core.exporter import _xlsx_header_pdf_style, _Libro as Workbook
         from utils.theme import accent_reportes
 
         wb = Workbook(); ws = wb.active; ws.title = "Curva S"
@@ -10890,6 +10949,7 @@ class InsumosWidget(_EscGlobalMixin, _PeriodosMixin, QWidget):
             f" border:1px solid {SILVER_300}; border-radius:4px; }}"
         )
         tb_hl.addWidget(cmb)
+        tb_hl.addWidget(self._crear_chk_laborables())
 
         from PySide6.QtWidgets import QCheckBox as _QChk
         chk_fechas = _QChk(tr("Mostrar fechas"))
@@ -11579,7 +11639,7 @@ class InsumosWidget(_EscGlobalMixin, _PeriodosMixin, QWidget):
             dlg = QDialog(self)
             dlg.setWindowTitle(tr("Vista previa — Adquisición de Insumos"))
             dlg.setWindowModality(Qt.ApplicationModal)
-            dlg.resize(1100, 800)
+            acotar_a_pantalla(dlg, 1100, 800)
             v = QVBoxLayout(dlg); v.setContentsMargins(8, 8, 8, 8); v.setSpacing(6)
             tb = QHBoxLayout()
             bn = (f"QPushButton {{ background:white; color:{SLATE_700};"
@@ -11749,10 +11809,9 @@ class InsumosWidget(_EscGlobalMixin, _PeriodosMixin, QWidget):
         - print_title_rows + print_title_cols para repetir encabezado y
           cols frozen en cada página al imprimir / convertir a ODS.
         """
-        from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
         from openpyxl.utils import get_column_letter
-        from core.exporter import _xlsx_header_pdf_style
+        from core.exporter import _xlsx_header_pdf_style, _Libro as Workbook
         from utils.theme import accent_reportes
 
         wb = Workbook(); ws = wb.active; ws.title = "Adquisiciones"

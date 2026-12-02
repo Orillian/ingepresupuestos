@@ -20,6 +20,7 @@ from core.database import get_db, get_config
 from models.usuario import Usuario
 from utils.i18n import N_, tr
 from utils.icons import icon, icon_colored
+from utils.pantalla import acotar_a_pantalla
 
 # ── Paleta Elementary ─────────────────────────────────────────────────────────
 BLUE_500  = "#F37329"
@@ -253,7 +254,7 @@ class _DialogMapa(QDialog):
         self._elev_worker = None
         self.setWindowTitle(tr("Ubicar el proyecto en el mapa"))
         self.setWindowModality(Qt.ApplicationModal)  # bloquea la app sin acoplar geometría
-        self.resize(760, 580)
+        acotar_a_pantalla(self, 760, 580)
         vl = QVBoxLayout(self)
         vl.setContentsMargins(12, 12, 12, 12)
         vl.setSpacing(8)
@@ -727,7 +728,14 @@ class NuevoProyectoView(QWidget):
         _uh.addWidget(self.btn_mapa)
         grid.addWidget(_ubic_cont, 1, 1, 1, 3)
         if es_peru():
-            self._setup_ubigeo_completer()
+            # Perezoso: los 1893 distritos se cargan con la primera tecla,
+            # no al abrir «Editar proyecto» (se notaba al entrar).
+            def _primera_tecla(t, self=self):
+                self.inp_ubic.textEdited.disconnect(_primera_tecla)
+                self._setup_ubigeo_completer()
+                if getattr(self, '_ubigeo_al_escribir', None):
+                    self._ubigeo_al_escribir(t)
+            self.inp_ubic.textEdited.connect(_primera_tecla)
 
         grid.addWidget(_label(tr("Cliente")), 2, 0)
         self.inp_cliente = _inp(tr("Cliente"))
@@ -955,6 +963,7 @@ class NuevoProyectoView(QWidget):
             if t.strip():
                 comp.complete()
         self.inp_ubic.textEdited.connect(_on_text)
+        self._ubigeo_al_escribir = _on_text
 
     def _seccion_financiero(self) -> QWidget:
         card = QFrame()
@@ -1148,6 +1157,11 @@ class NuevoProyectoView(QWidget):
         self.inp_costo_al.setText(
             self._parse_fecha_costo(_ca).toString('dd/MM/yyyy') if _ca else '')
         self.inp_grupo.setText(p.get('grupo_analisis', '') or '')
+        # setText deja el cursor al final y un campo angosto mostraba la cola
+        # («d Distrital de Ñaña» por «Municipalidad Distrital de Ñaña»).
+        for _inp in (self.inp_cliente, self.inp_admin, self.inp_ubic,
+                     self.inp_sub, self.inp_grupo):
+            _inp.setCursorPosition(0)
 
         idx = self.cmb_moneda.findData(p.get('moneda', 'Soles'))
         if idx >= 0: self.cmb_moneda.setCurrentIndex(idx)
@@ -1260,6 +1274,18 @@ class NuevoProyectoView(QWidget):
                     )
                 )
                 nuevo_id = cur.lastrowid
+                # El pie del país desde el principio. Sin filas en
+                # `pie_rubros` el total sale del pie simple (GG + utilidad +
+                # impuesto sobre el subtotal), y al abrir la pestaña «Pie» se
+                # sembraba el del país: en Colombia (AIU, IVA solo sobre la
+                # utilidad) el presupuesto total cambiaba con solo mirarla.
+                from core.pie import lineas_por_defecto
+                proy = conn.execute("SELECT * FROM proyectos WHERE id=?",
+                                    (nuevo_id,)).fetchone()
+                conn.executemany(
+                    "INSERT INTO pie_rubros (proyecto_id, codigo, nombre, pct,"
+                    " activo, orden, tipo, mostrar_pct) VALUES (?,?,?,?,?,?,?,?)",
+                    [(nuevo_id, *linea) for linea in lineas_por_defecto(proy)])
                 conn.commit()
                 conn.close()
                 self.btn_crear.setEnabled(True)

@@ -69,10 +69,29 @@ def _ventanas(base: str, origen, n_dias: int):
             [f"{unidad}{i + 1}" for i in range(n)])
 
 
-def _distribuir_ventanas(segs_json, ini, dur, parcial, ventanas) -> list:
+def _segmentos_en(segs: list, ini) -> list:
+    """Los segmentos de una tarea dividida, corridos a su inicio `ini` (el ES
+    del CPM). Se guardan con los días en que se dividió la tarea; si después
+    una predecesora la empuja, el Gantt los dibuja corridos (`offset = ES -
+    segs[0].inicio_dia`) y el dinero debe ir con ellos: sin esto el
+    valorizado, la Curva S y las adquisiciones lo dejaban en los días viejos."""
+    if not segs or not ini:
+        return segs
+    off = int(ini) - int(segs[0].get('inicio_dia', ini) or ini)
+    if not off:
+        return segs
+    return [{**s, 'inicio_dia': (s.get('inicio_dia', 1) or 1) + off} for s in segs]
+
+
+def _distribuir_ventanas(segs_json, ini, dur, parcial, ventanas,
+                         no_laborables=None) -> list:
     """Distribuye `parcial` en ventanas arbitrarias (s, e) según el schedule,
     proporcional a la superposición con los segmentos (generaliza
-    cronograma.distribuir_periodos a ventanas de largo variable)."""
+    cronograma.distribuir_periodos a ventanas de largo variable).
+
+    Con `no_laborables` (un set de días, aunque esté vacío) cada segmento
+    reparte su parte en partes iguales entre sus `duracion` días LABORABLES
+    desde `inicio_dia`, saltando los no laborables como hace el CPM."""
     segs = []
     if segs_json:
         try:
@@ -81,6 +100,7 @@ def _distribuir_ventanas(segs_json, ini, dur, parcial, ventanas) -> list:
             pass
     if not segs and (dur or 0) > 0:
         segs = [{'inicio_dia': ini or 1, 'duracion': dur}]
+    segs = _segmentos_en(segs, ini)
     total_dur = sum(s.get('duracion', 0) for s in segs)
     out = [0.0] * len(ventanas)
     if total_dur <= 0:
@@ -91,6 +111,19 @@ def _distribuir_ventanas(segs_json, ini, dur, parcial, ventanas) -> list:
         if s_dur <= 0:
             continue
         sp = parcial * s_dur / total_dur
+        if no_laborables is not None:
+            from bisect import bisect_right
+            inicios = [w[0] for w in ventanas]
+            dia, puestos = s_ini, 0
+            por_dia = sp / s_dur
+            while puestos < s_dur:
+                if dia not in no_laborables:
+                    i = bisect_right(inicios, dia) - 1
+                    if i >= 0 and dia <= ventanas[i][1]:
+                        out[i] += por_dia
+                    puestos += 1
+                dia += 1
+            continue
         tE = s_ini + s_dur - 1
         for i, (wS, wE) in enumerate(ventanas):
             ov = max(0, min(wE, tE) - max(wS, s_ini) + 1)

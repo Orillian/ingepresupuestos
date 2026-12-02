@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (
 
 from core.database import (get_db, get_decimales_ppto, get_decimales_metrado,
                            _rn, parcial_wysiwyg, partida_usa_acero)
-from utils.formatting import fmt, fmt_doc, parse_num, parse_num_opt, separadores
+from utils.formatting import (fmt, fmt_doc, parse_num, parse_num_opt,
+                              separadores, resolver_formula_celda)
 from utils.i18n import tr, N_
 from utils.icons import icon
 
@@ -662,6 +663,8 @@ class MetradosView(QWidget):
         if item.column() == 2:        # diámetro → normalizar + kg/ml automático
             self._ac_apply_diametro(row)
         elif item.column() in (3, 4, 5, 6, 8):
+            if resolver_formula_celda(item, self._proy.get('moneda', '')):
+                return
             # Completar «0» a la izquierda en decimales: «.1» → «0.1».
             t = (item.text() or '').strip()
             nt = ('0' + t if t[:1] in ('.', ',')
@@ -989,6 +992,22 @@ class MetradosView(QWidget):
                        # celdas editables: sin miles no hay punto ambiguo
                        miles=separadores(self._proy.get('moneda', ''))[1] == '.')
 
+    def _fmt_dim(self, v) -> str:
+        """Dimensión editable (N°Est … Alto). Vacía solo si no hay dato: un 0
+        se ve, porque anula el parcial y no es lo mismo que una celda vacía
+        (que no multiplica). Y no se redondea a los decimales de metrado: al
+        editar una celda se relee la fila entera, y una dimensión mostrada
+        redondeada (0.125 → «0.13») se guardaba así y cambiaba el metrado."""
+        if v is None or v == '':
+            return ""
+        v = float(v)
+        dec = get_decimales_metrado()
+        while dec < 10 and round(v, dec) != v:
+            dec += 1
+        return fmt_doc(v, dec, moneda=self._proy.get('moneda', ''),
+                       # celdas editables: sin miles no hay punto ambiguo
+                       miles=separadores(self._proy.get('moneda', ''))[1] == '.')
+
     def _add_dim_row(self, n: int, f: dict, partida_id: int):
         tbl = self.tbl
         row = tbl.rowCount()
@@ -1019,12 +1038,12 @@ class MetradosView(QWidget):
         it_u.setFlags(ro_flag)
         tbl.setItem(row, 2, it_u)
 
-        # N°Est, N°Elem, Área, Largo, Ancho, Alto (editables) — siempre 2 dec.
+        # N°Est, N°Elem, Área, Largo, Ancho, Alto (editables) — ver _fmt_dim.
         for c, key in [
             (3, 'n_estructuras'), (4, 'n_elementos'), (5, 'area'),
             (6, 'largo'), (7, 'ancho'), (8, 'alto'),
         ]:
-            it = QTableWidgetItem(self._fmt2(f.get(key)))
+            it = QTableWidgetItem(self._fmt_dim(f.get(key)))
             it.setFlags(ed_flag)
             it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             tbl.setItem(row, c, it)
@@ -1077,6 +1096,9 @@ class MetradosView(QWidget):
         row = item.row()
         if row >= len(self._row_kind) or self._row_kind[row] != 'dim':
             return
+        if (3 <= item.column() <= 8 and self._editable
+                and resolver_formula_celda(item, self._proy.get('moneda', ''))):
+            return
         partida_id = self._row_partida[row]
         try:
             self._guardar_fila(row, partida_id)
@@ -1103,8 +1125,8 @@ class MetradosView(QWidget):
             parcial *= d
         parcial = _rn(parcial, dec) if dims else 0.0
 
-        # Actualizar parcial + reformatear dimensiones a 2 decimales (sin
-        # re-disparar itemChanged).
+        # Actualizar parcial + reformatear las dimensiones (sin re-disparar
+        # itemChanged).
         self._loading = True
         it_p = tbl.item(row, 9)
         if it_p:
@@ -1113,7 +1135,7 @@ class MetradosView(QWidget):
                        (6, largo), (7, ancho), (8, alto)]:
             cell = tbl.item(row, c)
             if cell is not None:
-                cell.setText(self._fmt2(val))
+                cell.setText(self._fmt_dim(val))
         self._loading = False
 
         # Persistir fila ↔ DB
@@ -1415,17 +1437,44 @@ class MetradosView(QWidget):
         return super().eventFilter(obj, event)
 
     # ── Acciones ────────────────────────────────────────────────────────────
+    def _en_acero(self) -> bool:
+        """La pestaña Acero está a la vista: los botones sacan la planilla de
+        acero, no la Hoja de Metrados general (ronda visual 3.2.10)."""
+        stack = getattr(self, '_content_stack', None)
+        return stack is not None and stack.currentIndex() == 1
+
+    def _sin_acero_cargado(self) -> bool:
+        """En Acero pero sin ninguna fila de acero_detalle (la pestaña también
+        se muestra por la heurística kg + descripción): avisa y corta."""
+        conn = get_db()
+        try:
+            hay = conn.execute(
+                "SELECT 1 FROM acero_detalle WHERE partida_id IN "
+                "(SELECT id FROM partidas_ppto WHERE proyecto_id=?) LIMIT 1",
+                (self.pid,)).fetchone()
+        finally:
+            conn.close()
+        if hay:
+            return False
+        QMessageBox.information(self, tr("Planilla de acero"),
+                                tr("El proyecto no tiene planillas de acero."))
+        return True
+
     def _exportar_excel(self):
         from datetime import datetime
         import re
+        acero = self._en_acero()
+        if acero and self._sin_acero_cargado():
+            return
         nombre = self._proy.get('nombre') or 'proyecto'
         slug = re.sub(r'[^\w\s-]', '', nombre)[:40].strip()
         slug = re.sub(r'\s+', '_', slug) or "proyecto"
         fecha = datetime.now().strftime("%Y%m%d_%H%M")
-        sugerido = f"{slug}_metrados_{fecha}.xlsx"
+        sugerido = f"{slug}_{'acero' if acero else 'metrados'}_{fecha}.xlsx"
 
         path, _ = QFileDialog.getSaveFileName(
-            self, tr("Exportar Hoja de Metrados"), sugerido, "Excel (*.xlsx)"
+            self, tr("Exportar Planilla de Acero") if acero
+            else tr("Exportar Hoja de Metrados"), sugerido, "Excel (*.xlsx)"
         )
         if not path:
             return
@@ -1433,7 +1482,7 @@ class MetradosView(QWidget):
             path += ".xlsx"
         try:
             from core.exporter import exportar_metrados
-            buf = exportar_metrados(self.pid)
+            buf = exportar_metrados(self.pid, solo_acero=acero)
             with open(path, "wb") as f:
                 f.write(buf.getvalue())
         except Exception as e:
@@ -1445,17 +1494,25 @@ class MetradosView(QWidget):
                                 tr("Archivo guardado:\n{path}").format(path=path))
 
     def _imprimir(self):
-        """Muestra una vista previa de impresión del PDF de metrados."""
+        """Vista previa del PDF de la pestaña a la vista: Hoja de Metrados
+        o Planilla de Acero."""
+        acero = self._en_acero()
+        if acero and self._sin_acero_cargado():
+            return
         try:
             import tempfile, os
             from core.pdf_reports import generar_pdf_archivo
             tmp_pdf = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
             tmp_pdf.close()
-            generar_pdf_archivo("metrados", self.pid, tmp_pdf.name)
+            generar_pdf_archivo("metrados_acero" if acero else "metrados",
+                                self.pid, tmp_pdf.name)
 
             from views.imprimir_seleccion_dialog import VistaPreviaDialog
-            VistaPreviaDialog(self, tmp_pdf.name, tr("Hoja de Metrados"),
-                              nombre_archivo="hoja-de-metrados.pdf").exec()
+            VistaPreviaDialog(
+                self, tmp_pdf.name,
+                tr("Planilla de Acero") if acero else tr("Hoja de Metrados"),
+                nombre_archivo="planilla-de-acero.pdf" if acero
+                else "hoja-de-metrados.pdf").exec()
             try:
                 os.unlink(tmp_pdf.name)
             except Exception:

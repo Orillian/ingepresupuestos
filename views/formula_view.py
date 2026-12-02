@@ -52,6 +52,7 @@ from utils.icons import icon
 
 # ── Paleta — aliases de tokens centralizados (utils/theme.py) ────────────────
 from utils.theme import C
+from utils.pantalla import acotar_a_pantalla
 
 ORANGE       = C.brand
 ORANGE_DARK  = C.brand_hover
@@ -109,7 +110,7 @@ class DecretoDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(
             tr("D.S. 011-79-VC — Reglamento de fórmulas polinómicas"))
-        self.resize(940, 760)
+        acotar_a_pantalla(self, 940, 760)
         v = QVBoxLayout(self)
         v.setContentsMargins(12, 12, 12, 10)
         v.setSpacing(8)
@@ -199,7 +200,7 @@ class IndicesDelProyectoDialog(QDialog):
                  formula_id=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(tr("Índices unificados del proyecto"))
-        self.resize(1040, 620)
+        acotar_a_pantalla(self, 1040, 620)
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 14, 16, 12)
         v.setSpacing(10)
@@ -354,7 +355,7 @@ class DesgloseIUDialog(QDialog):
                  moneda: str = 'Soles', formula_id=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(tr("Índice {codigo} — {nombre}").format(codigo=codigo, nombre=nombre))
-        self.resize(1040, 600)
+        acotar_a_pantalla(self, 1040, 600)
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 14, 16, 12)
         v.setSpacing(10)
@@ -432,6 +433,11 @@ class DesgloseIUDialog(QDialog):
         bb.rejected.connect(self.accept)
         bb.accepted.connect(self.accept)
         v.addWidget(bb)
+
+
+# Marca del presupuesto principal en la lista de partes (sus partidas tienen
+# `sub_presupuesto_id` NULL; los ids de sub_presupuestos empiezan en 1).
+_PRINCIPAL = 0
 
 
 class FormulasDialog(QDialog):
@@ -519,16 +525,28 @@ class FormulasDialog(QDialog):
             return
         self.formula_activa = f['id']
         conn = get_db()
-        subs = conn.execute(
+        subs = [(s['id'], s['nombre']) for s in conn.execute(
             "SELECT id, nombre FROM sub_presupuestos WHERE proyecto_id=? "
             "ORDER BY orden, id", (self.pid,)
-        ).fetchall()
+        ).fetchall()]
+        principal = conn.execute(
+            "SELECT sub_presupuesto FROM proyectos WHERE id=?", (self.pid,)
+        ).fetchone()
         conn.close()
-        marcados = {s['id'] for s in f['subpresupuestos']}
+        if subs:
+            # El presupuesto principal también es una parte de la obra (sus
+            # partidas no tienen sub-presupuesto). Sin él en la lista, una
+            # fórmula para el principal tenía que quedar «toda la obra» y
+            # volvía a contar los subpresupuestos de las otras fórmulas.
+            subs.insert(0, (_PRINCIPAL, (principal[0] if principal else '')
+                            or tr('Principal')))
+        marcados = {_PRINCIPAL if s['id'] is None else s['id']
+                    for s in f['subpresupuestos']}
         self.lst_subs.blockSignals(True)
         self.lst_subs.clear()
-        for s in subs:
-            it = QListWidgetItem(s['nombre'])
+        for sid, nombre in subs:
+            s = {'id': sid}
+            it = QListWidgetItem(nombre)
             it.setData(Qt.UserRole, s['id'])
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             it.setCheckState(Qt.Checked if s['id'] in marcados else Qt.Unchecked)
@@ -541,10 +559,11 @@ class FormulasDialog(QDialog):
         f = self._actual()
         if not f:
             return
-        ids = [self.lst_subs.item(i).data(Qt.UserRole)
-               for i in range(self.lst_subs.count())
-               if self.lst_subs.item(i).checkState() == Qt.Checked
-               and self.lst_subs.item(i).data(Qt.UserRole) is not None]
+        ids = [None if sid == _PRINCIPAL else sid
+               for sid in (self.lst_subs.item(i).data(Qt.UserRole)
+                           for i in range(self.lst_subs.count())
+                           if self.lst_subs.item(i).checkState() == Qt.Checked)
+               if sid is not None]
         asignar_subpresupuestos(f['id'], ids)
         self._recargar()
 

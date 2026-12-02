@@ -26,7 +26,7 @@ from core.config import DB_PATH, ESTADOS_PROYECTO
 from core.database import get_db, calcular_totales
 from models.usuario import Usuario
 from widgets.num_item import NumItem
-from utils.formatting import fmt
+from utils.formatting import fmt, fecha_local
 from utils.session import get_ultimo_proyecto, set_ultimo_proyecto
 from utils.i18n import tr, N_
 
@@ -41,7 +41,11 @@ class _NameLabel(QWidget):
         self._texto     = texto
         self._max_lines = max_lines
         self._color     = QColor(color)
-        self._font      = QFont("Ubuntu Sans", font_size)
+        # Sin Ubuntu Sans (Windows, macOS, otras distros) cae a Inter, que
+        # la app registra al arrancar; no a la genérica del sistema.
+        self._font      = QFont()
+        self._font.setFamilies(["Ubuntu Sans", "Ubuntu", "Inter"])
+        self._font.setPointSize(font_size)
         self._font.setWeight(QFont.Normal)
 
         fm = QFontMetrics(self._font)
@@ -440,15 +444,16 @@ def _mostrar_menu_proyecto(pid: int, pos, parent,
         "aprobado":    ("✅  " + tr("Aprobado"),        "aprobado"),
         "ejecutado":   ("🏗  " + tr("En ejecución"),    "ejecutado"),
     }
+    # Un invitado no cambia el estado (en el proyecto el pill tampoco).
+    invitado = usuario and usuario.es_invitado
     act_estados = {}
     for key, (lbl, _) in estados_items.items():
         a = sub_estado.addAction(lbl + ("  ✓" if key == estado else ""))
-        a.setEnabled(key != estado)
+        a.setEnabled(key != estado and not invitado)
         act_estados[a] = key
     menu.addSeparator()
 
     # ── Edición ────────────────────────────────────────────────────────────
-    invitado = usuario and usuario.es_invitado
     act_edit  = _act(tr("Editar"),   "editar",   disabled=invitado)
     act_copy  = _act(tr("Copiar"),   "copiar",   disabled=invitado)
     menu.addSeparator()
@@ -589,8 +594,15 @@ def _mostrar_menu_proyecto(pid: int, pos, parent,
         _exportar_proyecto(pid, nombre, moneda, act_exp[chosen], parent)
         return
 
-    # Eliminar
+    # Eliminar: lo confirma y lo borra el dashboard (`_eliminar_proyecto`).
+    # Antes se preguntaba y se borraba aquí con un sqlite3.connect a secas
+    # —sin `PRAGMA foreign_keys`, así que el ON DELETE CASCADE no corría y
+    # partidas, ACU, valorizaciones… quedaban huérfanas en la base— y
+    # después el dashboard volvía a preguntar «¿Eliminar el proyecto «397»?».
     if chosen == act_del:
+        if card_signals:
+            card_signals.eliminar.emit(pid)
+            return
         if not _confirmar(
             parent, tr("Eliminar proyecto"),
             tr("¿Eliminar «{nombre}»?\n"
@@ -598,12 +610,12 @@ def _mostrar_menu_proyecto(pid: int, pos, parent,
                "Esta acción no se puede deshacer.").format(nombre=nombre)
         ):
             return
-        conn = sqlite3.connect(DB_PATH)
-        conn.execute("DELETE FROM proyectos WHERE id=?", (pid,))
-        conn.commit()
-        conn.close()
-        if card_signals:
-            card_signals.eliminar.emit(pid)
+        conn = get_db()
+        try:
+            conn.execute("DELETE FROM proyectos WHERE id=?", (pid,))
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _exportar_proyecto(pid: int, nombre: str, moneda: str, tipo: str, parent):
@@ -688,7 +700,7 @@ class _ProjectCard(QWidget):
         cliente   = row.get('cliente') or ''
         ubicacion = row.get('ubicacion') or ''
         self._meta1 = '  ·  '.join(filter(None, [cliente, ubicacion]))
-        fecha = (row.get('modificado_en') or row.get('creado_en') or '')[:10]
+        fecha = fecha_local(row.get('modificado_en') or row.get('creado_en'))
         m2 = [fecha] if fecha else []
         m2.append((tr("{n} partida") if n_part == 1
                    else tr("{n} partidas")).format(n=n_part))
@@ -981,6 +993,8 @@ class _ProjectCard(QWidget):
     # ── Estado ────────────────────────────────────────────────────────────
 
     def _cambiar_estado(self):
+        if self.usuario and self.usuario.es_invitado:
+            return
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
         estados = [
@@ -1400,7 +1414,11 @@ class _RowColorDelegate(QStyledItemDelegate):
                     painter.drawText(rect.left(), y0 + i * lh + fm.ascent(), line)
             else:
                 align = index.data(Qt.TextAlignmentRole) or (Qt.AlignLeft | Qt.AlignVCenter)
-                painter.drawText(rect, align, str(text))
+                # Con «…» si no cabe: centrado y sin elidir, un portafolio
+                # largo salía cortado por ambos lados («nda y desarrollo url»).
+                texto = painter.fontMetrics().elidedText(
+                    str(text), Qt.ElideRight, rect.width())
+                painter.drawText(rect, align, texto)
             painter.restore()
 
 
@@ -1648,6 +1666,7 @@ class _ListView(QWidget):
             self.tbl.setItem(r, 5, it_pf)
             it_pf.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
             if portafolio_nombre:
+                it_pf.setToolTip(portafolio_nombre)
                 color_p = row.get('portafolio_color') or SLATE_500
                 cp = QColor(color_p); cp_bg = QColor(cp); cp_bg.setAlphaF(0.15)
                 it_pf.setForeground(cp)
@@ -1688,7 +1707,7 @@ class _ListView(QWidget):
             self.tbl.setItem(r, 8, it)
 
             # Col 9 — Fecha
-            it = QTableWidgetItem((row.get('modificado_en') or row.get('creado_en') or "")[:10])
+            it = QTableWidgetItem(fecha_local(row.get('modificado_en') or row.get('creado_en')))
             it.setForeground(QColor(SLATE_300))
             it.setBackground(bg_fila)
             self.tbl.setItem(r, 9, it)
@@ -1836,6 +1855,7 @@ class DashboardView(QWidget):
     abrir_proyecto           = Signal(int)
     nuevo_proyecto           = Signal()
     editar_proyecto_solicitado = Signal(int)
+    proyecto_eliminado       = Signal(int)   # la ventana cierra su pestaña
     ir_a_importar            = Signal()   # estado vacío → vista Importar
 
     def __init__(self, usuario: Usuario, parent=None):
@@ -2121,6 +2141,9 @@ class DashboardView(QWidget):
         self._portafolios_hl = _FlowLayout(bar, margin_h=20, margin_v=4,
                                             h_spacing=6, v_spacing=4)
         self._recargar_portafolios_bar()
+        # La primera `cargar_proyectos` llega en el mismo arranque, sin nada
+        # que pueda cambiar los conteos entre medio: no vuelve a consultarlos.
+        self._pf_recien_armada = True
         return bar
 
     def _recargar_portafolios_bar(self):
@@ -2141,12 +2164,13 @@ class DashboardView(QWidget):
 
         from core.database import listar_portafolios as _listar
         portafolios = _listar()
+        sin_clas = self._contar_sin_clasificar(portafolios)
+        self._pf_firma = self._firma_portafolios(portafolios, sin_clas)
 
         # Tag "Todos"
         self._portafolios_hl.addWidget(self._mk_tag_portafolio(
             None, tr("Todos"), SLATE_500,
-            sum(p['n_proyectos'] for p in portafolios) +
-            self._contar_sin_clasificar(portafolios),
+            sum(p['n_proyectos'] for p in portafolios) + sin_clas,
         ))
         # Tags de portafolios
         for p in portafolios:
@@ -2154,7 +2178,6 @@ class DashboardView(QWidget):
                 p['id'], p['nombre'], p['color'], p['n_proyectos']
             ))
         # Tag "Sin clasificar"
-        sin_clas = self._contar_sin_clasificar(portafolios)
         if sin_clas > 0 or not portafolios:
             self._portafolios_hl.addWidget(self._mk_tag_portafolio(
                 0, tr("Sin clasificar"), SLATE_300, sin_clas
@@ -2176,6 +2199,31 @@ class DashboardView(QWidget):
         )
         btn_new.clicked.connect(self._crear_portafolio)
         self._portafolios_hl.addWidget(btn_new)
+
+    def _firma_portafolios(self, portafolios: list[dict], sin_clas: int):
+        return (self._portafolio_filter, sin_clas,
+                tuple((p['id'], p['nombre'], p['color'], p['n_proyectos'])
+                      for p in portafolios))
+
+    def _refrescar_portafolios_si_cambio(self):
+        """Los conteos «Todos · N» y los de cada portafolio cambian al
+        crear, copiar, borrar o importar un proyecto, y esos caminos solo
+        llaman a `cargar_proyectos`: la barra se quedaba con el número viejo.
+        Se reconstruye solo si algo cambió (no en cada tecla del buscador)."""
+        if getattr(self, '_portafolios_hl', None) is None:
+            return
+        if getattr(self, '_pf_recien_armada', False):
+            self._pf_recien_armada = False
+            return
+        from core.database import listar_portafolios as _listar
+        try:
+            portafolios = _listar()
+        except Exception:
+            return
+        firma = self._firma_portafolios(
+            portafolios, self._contar_sin_clasificar(portafolios))
+        if firma != getattr(self, '_pf_firma', None):
+            self._recargar_portafolios_bar()
 
     def _contar_sin_clasificar(self, portafolios: list[dict]) -> int:
         try:
@@ -2310,6 +2358,7 @@ class DashboardView(QWidget):
 
     def cargar_proyectos(self):
         from utils.formatting import norm_busqueda
+        self._refrescar_portafolios_si_cambio()
         buscar = self.inp_buscar.text().strip()
         estado = self.cmb_estado.currentData()
         orden  = self.cmb_orden.currentIndex()
@@ -2732,4 +2781,5 @@ class DashboardView(QWidget):
         conn.execute("DELETE FROM proyectos WHERE id=?", (pid,))
         conn.commit()
         conn.close()
+        self.proyecto_eliminado.emit(pid)
         self.cargar_proyectos()
